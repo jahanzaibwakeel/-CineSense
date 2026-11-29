@@ -32,6 +32,7 @@ data/processed/
 models/
 artifacts/
 .cache/
+docs/
 
 # IDE / OS
 .idea/

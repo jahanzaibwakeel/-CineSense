@@ -22,5 +22,10 @@ Copy `.env.example` to an ignored `.env` for Docker Compose. Compose reads Postg
 | `CINESENSE_DATABASE_URL` | Python data platform | No | Optional PostgreSQL URL; otherwise the Spring datasource settings are translated. |
 | `HUGGINGFACE_HUB_TOKEN` | Future private/gated model access | No | Reserved; not read by current code. Public model access may not require one. Never bake it into an image. |
 | `AI_SERVICE_URL` | Future API-to-AI client | No | Reserved; not read by current code. |
+| `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL_ID`, `EMBEDDING_MODEL_REVISION` | Data-platform and AI retrieval | No | Model space configuration. Creation resolves a Transformers revision to an immutable Hugging Face commit; it does not download weights. |
+| `EMBEDDING_DEVICE`, `EMBEDDING_PRECISION`, `EMBEDDING_BATCH_SIZE`, `EMBEDDING_MAX_LENGTH` | Lazy local encoder | No | Automatic CUDA/CPU selection, bounded batching and sequence length. |
+| `EMBEDDING_NORMALIZE`, `EMBEDDING_DIMENSIONS`, `EMBEDDING_SIMILARITY_METRIC` | Embedding space | No | Persisted with the space and validated against model output. |
+| `EMBEDDING_CACHE_DIR`, `EMBEDDING_TEMPLATE_VERSION`, `EMBEDDING_QUERY_INSTRUCTION_VERSION`, `EMBEDDING_POOLING`, `EMBEDDING_DOCUMENT_LOCALE` | Data-platform and AI retrieval | No | Cache and reproducible preprocessing configuration. |
+| `HF_TOKEN` / `HUGGINGFACE_HUB_TOKEN` | Optional Hugging Face private/gated model access | No | Read only by model provider. Never expose to frontend or logs. |
 
 Do not add provider keys, model credentials, user data, dataset archives, or database passwords to Git. If a secret is accidentally committed, rotate it; deleting the line does not revoke it.

@@ -23,7 +23,7 @@ docker compose exec postgres psql -U cinesense -d cinesense -c "SELECT extname, 
 
 Flyway upgrades run automatically when the API starts. Add a new `Vn__description.sql` migration; do not edit an applied migration. Review the schema using Flyway validation and the database integration tests before committing.
 
-V9–V12 add ingestion run/checkpoint/failure state, canonical overview/tagline claims, provider identity/idempotency support, external IDs, genre/company links, temporal relationship claims, and review-only fuzzy identity candidates. The Python data-platform uses these same Flyway migrations; it does not create a second schema or migration track. See [data-platform documentation](../data-platform/README.md).
+V9–V12 add ingestion run/checkpoint/failure state, canonical overview/tagline claims, provider identity/idempotency support, external IDs, genre/company links, temporal relationship claims, and review-only fuzzy identity candidates. V13 adds purpose-specific AI-use permissions and reviewable enrichment candidates. V14 adds versioned embedding configuration/fingerprints, source permission snapshots, indexing checkpoints/failures, and prefix indexes. V15 separates AI embedding permission from AI enrichment permission and records enrichment permission snapshots. V16 adds temporal validity and current-row uniqueness for movie titles, person names, and content-attribute assertions, plus source-policy timestamps for semantic document traces. The Python data-platform uses these same Flyway migrations; it does not create a second schema or migration track. See [data-platform documentation](../data-platform/README.md) and [Phase 5 retrieval](../docs/phase-5-retrieval.md).
 
 For a development backup:
 

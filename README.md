@@ -1,6 +1,6 @@
 # CineSense
 
-**Describe the feeling. Discover the film.** CineSense is an AI-powered movie discovery platform, built as a maintainable monorepo. Phases 1 and 2 provide the Next.js foundation and design system, Spring Boot and FastAPI services, plus a provenance-aware PostgreSQL 17 + pgvector schema. No fabricated movie catalog or model weights are included. Discovery features are not connected yet.
+**Describe the feeling. Discover the film.** CineSense is an AI-powered movie discovery platform, built as a maintainable monorepo. The repository includes a provenance-aware PostgreSQL 17 + pgvector schema, bounded source ingestion and review-first enrichment, permission-aware embedding/retrieval foundations, and a deterministic discovery MVP connected across a JavaScript/JSX Next.js interface, Spring Boot API, and FastAPI service. The development database contains a reviewed 50-record CMU/Wikidata catalog; source AI permissions remain absent, so the catalog currently yields no eligible semantic documents or vectors. The 50-query evaluation set is unjudged. No model weights or fabricated movie records are bundled.
 
 ## Requirements
 

@@ -1,6 +1,6 @@
 # CineSense architecture
 
-**Status:** Phase 3 ingestion foundation implemented, with live TMDB access gated on explicit operator terms/source acknowledgements. The web discovery, recommendation engine, and AI enrichment remain planned. This document distinguishes running components from planned components.
+**Status:** Phase 3–5 foundations and a limited deterministic Phase 6 discovery MVP are implemented. Live TMDB access remains gated on explicit operator terms/source acknowledgements; semantic processing separately requires source-specific AI-use permission. The current imported catalog has no AI permissions or vectors, and the Phase 5 relevance set remains unjudged. Model-assisted query understanding, reranking, and user accounts are future work.
 
 ## Product and engineering principles
 
@@ -16,36 +16,40 @@
 ```mermaid
 flowchart LR
   Person[Viewer] --> Web[Next.js App Router<br/>JavaScript and JSX]
-  Web -->|REST, planned| API[Spring Boot application API<br/>Java]
+  Web -->|REST discovery contract| API[Spring Boot application API<br/>Java]
   API -->|JPA, Flyway and JDBC| DB[(PostgreSQL 17<br/>pgvector + full-text search)]
-  API -->|stateless inference calls, planned| AI[FastAPI AI service<br/>Python]
-  AI -->|versioned model adapter, planned| HF[Hugging Face models<br/>lazy load]
+  API -->|query and retrieval contracts| AI[FastAPI AI service<br/>Python retrieval contract]
+  AI -->|query embeddings on demand| HF[Versioned local model<br/>lazy load]
   Sources[Authorized catalog sources] --> Adapters[Python provider adapters<br/>TMDB implemented]
   Adapters -->|in-memory responses and hashes| Pipeline[Data validation and normalization<br/>implemented]
   Pipeline --> DB
   Pipeline -->|dataset and evaluation versions| DVC[DVC, planned]
   Pipeline -->|orchestrated jobs| Prefect[Prefect, planned]
   AI -->|experiments and approved model versions| MLflow[MLflow, planned]
-  API -. current .-> APIHealth[Health endpoint]
-  AI -. current .-> AIHealth[Health endpoint]
+  API -. current .-> APIHealth[Health and DB readiness<br/>ephemeral discovery sessions]
+  AI -. current .-> AIHealth[Health, DB readiness and internal retrieval]
   DB -. current Compose service .-> PG[PostgreSQL 17 + pgvector 0.8.7]
 ```
 
 ### Current implementation
 
-- `apps/web`: Next.js 16 App Router and React in JSX; a foundation landing screen with Tailwind CSS, custom design tokens, and Lucide icons, not a connected discovery flow. Its scripts select the supported Webpack compiler because Turbopack's PostCSS child process exited during a Windows build in this environment. Motion is deferred until an interaction benefits from it.
-- `services/api`: Spring Boot 4.2 / Java 21 with `/health`, Actuator database readiness, PostgreSQL JDBC/JPA, and Flyway schema migrations. Auth and feature APIs are not implemented.
-- `services/ai`: FastAPI with `/health`; no model loading, inference, or recommendation mocks.
+- `apps/web`: Next.js 16 App Router and React in JSX; a cinematic discovery interface with editable intent, clarification, refinement, results, and honest empty/error states. It calls Spring through a same-origin rewrite. Its scripts select the supported Webpack compiler because Turbopack's PostCSS child process exited during a Windows build in this environment.
+- `services/api`: Spring Boot 4.2 / Java 21 with `/health`, Actuator database readiness, PostgreSQL JDBC/JPA, Flyway schema migrations, and anonymous bounded discovery/session endpoints. Sessions are in-memory; user authentication and durable accounts are not implemented.
+- `services/ai`: FastAPI health/readiness, deterministic English query-understanding contracts, and internal retrieval endpoints; model inference is lazy and space-specific.
+- `data-platform`: bounded ingestion, permission-aware enrichment, deterministic semantic documents, versioned embedding indexing, exact vector retrieval, PostgreSQL lexical retrieval, RRF and human-label evaluation.
+- Retrieval rechecks permission/provenance snapshots. pgvector uses exact scans until real catalog benchmarks justify ANN.
 - `docker-compose.yml`: local PostgreSQL 17 with pgvector 0.8.7. Migrations run on API startup. Monitoring, orchestration, and model services are later phases.
 - `.github/workflows/ci.yml`: frontend build, API Maven verification, and AI health test checks.
+
+See [Phase 5 retrieval](docs/phase-5-retrieval.md) for model, indexing, query contract, rights gates, evaluation and Windows commands.
 
 ## Component responsibilities
 
 | Component | Owns | Must not own |
 |---|---|---|
-| Next.js web | Accessible discovery, search refinement UI, movie presentation, watchlist/profile views | Provider credentials, source ingestion, model inference |
-| Spring Boot API | Identity and authorization, user state, search sessions/messages, preferences, watchlists, orchestration and REST contracts | Embedding model internals or ingestion jobs |
-| FastAPI AI | Query intent parsing, embedding adapters, retrieval/rerank orchestration, enrichment, evidence-grounded explanation | Authentication or durable user profile state |
+| Next.js web | Accessible discovery UI, intent refinement, and movie presentation | Provider credentials, source ingestion, model inference, backend authorization |
+| Spring Boot API | Current application-facing discovery routes, bounded ephemeral sessions, orchestration, and REST contracts; future identity/user state | Embedding model internals or ingestion jobs |
+| FastAPI AI | Current deterministic intent contracts and retrieval; embedding adapters and enrichment | Authentication or durable user profile state |
 | Data platform | Provider adapters, raw snapshots where permitted, normalization, provenance, validation/quarantine, semantic documents | User-specific application state |
 | PostgreSQL | Canonical catalog, evidence/provenance, app data, search state, full-text index and version-isolated vectors | Model downloads or large source archives |
 | MLOps | Reproducible experiments, data/model version references, quality gates, model promotion and rollback | Silent model promotion based on successful inference alone |

@@ -1,6 +1,6 @@
 # Development setup
 
-This guide describes the current Windows 11 / PowerShell foundation. It does not imply that catalog search, sign-in, AI models, or user features are implemented yet.
+This guide describes the Windows 11 / PowerShell development foundation and the current anonymous discovery MVP. Query interpretation is deterministic; no model weights are needed to run the UI or empty-state search flow.
 
 ## Prerequisites
 
@@ -15,12 +15,11 @@ This guide describes the current Windows 11 / PowerShell foundation. It does not
 From the repository root:
 
 ```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 npm ci
-docker compose up -d postgres
+docker compose --env-file .env.example up -d postgres
 ```
 
-The example binds PostgreSQL to host port `55432` to avoid common Windows PostgreSQL port conflicts. The container still listens on 5432. Compose reads `.env`; standalone app processes do not automatically inherit its settings. The Spring datasource URL in `.env` is already aligned with this port. When changing the port or credentials, update the matching `SPRING_DATASOURCE_*` values too.
+The example binds PostgreSQL to host port `55432` to avoid common Windows PostgreSQL port conflicts. The container still listens on 5432. The command explicitly uses `.env.example` for local Compose defaults. Standalone app processes inherit environment variables from the PowerShell process that starts them; configure `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, and `SPRING_DATASOURCE_PASSWORD` in Windows User or Process environment settings. Do not print their values. If changing ports, update the URL and Compose host-port setting consistently.
 
 ## Run the services
 
@@ -37,25 +36,23 @@ Open `http://localhost:3000`.
 **Spring Boot API, from the repository root:**
 
 ```powershell
-$envLines = Get-Content .env | Where-Object { $_ -match '^(SPRING_DATASOURCE_URL|SPRING_DATASOURCE_USERNAME|SPRING_DATASOURCE_PASSWORD)=' }
-foreach ($line in $envLines) {
-    $name, $value = $line -split '=', 2
-    [Environment]::SetEnvironmentVariable($name, $value, 'Process')
-}
-mvn -f services/api/pom.xml spring-boot:run
+mvn spring-boot:run
 ```
 
-Health: `http://localhost:8080/health`; database readiness: `http://localhost:8080/actuator/health`. Flyway applies schema migrations on startup, then Hibernate validates the schema. Set `API_PORT` in the API process environment to change its port. Set `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, and `SPRING_DATASOURCE_PASSWORD` to match any non-default Compose settings.
+Run from `services/api` in a PowerShell process that already has the datasource variables. The AI-service URL defaults to `http://localhost:8000`; override it with `CINESENSE_AI_BASE_URL` if needed.
+
+Health: `http://localhost:8080/health`; database readiness: `http://localhost:8080/actuator/health`. Discovery API routes are documented in [API_DOCUMENTATION.md](API_DOCUMENTATION.md). Flyway applies pending migrations on startup, then Hibernate validates the schema. Set `API_PORT` in the API process environment to change its port. Set datasource variables to match any non-default Compose settings.
 
 **FastAPI service, from the repository root:**
 
 ```powershell
 py -m venv services/ai/.venv
 & .\services\ai\.venv\Scripts\python.exe -m pip install -r services/ai/requirements.txt
+& .\services\ai\.venv\Scripts\python.exe -m pip install -e .\data-platform
 & .\services\ai\.venv\Scripts\python.exe -m uvicorn --app-dir services/ai app.main:app --reload
 ```
 
-Health: `http://localhost:8000/health`. The current service has no model or catalog dependency. No model download is required.
+Health: `http://localhost:8000/health`; readiness: `http://localhost:8000/ready`. Discovery and lexical retrieval require the datasource variables in the process environment. With no eligible vectors, discovery stays on the lexical branch and does not initialize a model. Semantic inference initializes local model weights lazily on the first eligible semantic search. For deliberate local inference only, install `python -m pip install -e "data-platform[hf]"`; this does not download model weights by itself.
 
 **Python data platform, from the repository root:**
 

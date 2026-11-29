@@ -1,6 +1,6 @@
 # CineSense data platform
 
-The Python package in `data-platform/` ingests bounded TMDB discovery/search results independently from the FastAPI inference service. It normalizes provider payloads into Pydantic contracts and stores assertions in the existing PostgreSQL schema through the same Flyway migrations as the Spring API. It never stores complete response bodies or raw debug snapshots.
+The Python package in `data-platform/` ingests bounded TMDB discovery/search results and provides a separate review-first annotation pipeline. It normalizes provider payloads into Pydantic contracts and stores assertions in the existing PostgreSQL schema through the same Flyway migrations as the Spring API. It never stores complete response bodies or raw debug snapshots.
 
 ## Windows 11 / PowerShell setup
 
@@ -97,11 +97,28 @@ flowchart TD
   Next -->|Run completes| Done[Close run with status and summary]
 ```
 
+## Phase 4 enrichment
+
+Phase 4 reads only eligible persisted overview assertions from a source with a separate, reviewed `AI_ENRICHMENT=PERMITTED` database permission. Existing TMDB terms, attribution and persistence gates remain required for TMDB operations; none of them grants AI rights. Inference is lazy and optional. Startup, tests and dry-runs do not load Transformers or download models. Model outputs require strict schema validation and exact source-quote evidence, remain pending until human review, and are never written into provider fields. See [Phase 4 AI enrichment](../docs/phase-4-ai-enrichment.md) for setup, commands, rights gating and evaluation input requirements.
+
+```powershell
+python -m data_platform.cli enrich inspect --movie-id <movie-uuid>
+python -m data_platform.cli enrich run --limit 20 --dry-run
+```
+
+Install local inference dependencies only when ready to execute an approved model run: `python -m pip install -e "data-platform[hf]"`. See the Phase 4 guide before using `--execute`.
+
+## Phase 5 embeddings and retrieval
+
+Indexing reuses Phase 4 source-use permissions and only includes permitted, current source records plus approved annotations. Run `python -m data_platform.cli embeddings spaces create`, explicitly activate the returned planned space, then use `embeddings index --dry-run` before the separately acknowledged `--execute`. The AI service exposes `POST /internal/retrieval/search`; use an explicit active space ID. Exact operating instructions, JSON contract, evaluation input format, recovery, resource notes, and diagrams are in [Phase 5 retrieval](../docs/phase-5-retrieval.md).
+
+Embedding inference packages are optional and are not installed by ordinary tests. No model weights or evaluation labels are included. No ANN index is created until measured catalog-scale recall and latency support one.
+
 ## Provenance and data quality
 
 Movie/provider stable IDs anchor source-record identity. Each field/claim creates an evidence row with a field locator and payload SHA-256, then a `PROVIDER` provenance row. Canonical title, date/runtime/language/status/adult/budget/revenue, overview/tagline, genre, country, company, external identifier, person-name and credit claims point to this provenance. The raw response is handled in memory; plot text is stored only in the dedicated canonical text assertion and only after policy acknowledgement. Person IDs are reused across movie credits. TMDB genre IDs map to the existing `genre` category as `tmdb-<id>`.
 
-Repeated identical revisions reuse evidence and provenance and are protected by database uniqueness constraints. Changed text/facts keep superseded assertions with validity timestamps; current credits, countries, and genre mappings are expired on changed provider snapshots. Semantic document rows are marked stale when canonical input changes; embeddings and AI enrichment are not generated. Similar title/year records receive a scored `REVIEW_REQUIRED` candidate and are never merged automatically.
+Repeated identical revisions reuse evidence and provenance and are protected by database uniqueness constraints. Changed text/facts keep superseded assertions with validity timestamps; current credits, countries, and genre mappings are expired on changed provider snapshots. Semantic document rows are marked stale when canonical input changes; embeddings are not generated. Similar title/year records receive a scored `REVIEW_REQUIRED` candidate and are never merged automatically.
 
 Run summaries are stored in `ingestion_runs`; committed pages update `ingestion_checkpoints`; invalid and failed movie records are stored in `ingestion_failures`. Rejected/failure detail is constrained and never includes a provider response body. Per-run quality metrics include discovered, accepted, rejected, failed, invalid dates, missing fields, duplicate identities, missing credits and source-mapping failure counts.
 
@@ -111,6 +128,10 @@ Run summaries are stored in `ingestion_runs`; committed pages update `ingestion_
 - V10 adds provider entity identity support, idempotency indexes, temporal relationship assertions, genre source links, external IDs, and production-company tables.
 - V11 records reviewable fuzzy title/year identity candidates; matching never merges canonical movies automatically.
 - V12 adds validity ranges to movie/company membership so later provider corrections can expire stale relationships.
+- V13 adds purpose-specific AI source permissions, approved taxonomy aliases, enrichment generations/candidates/evidence and human review events.
+- V14 adds embedding runtime configuration hashes and document input fingerprints, source/permission snapshots, indexing checkpoints and failures, and short-prefix B-tree indexes.
+- V15 separates AI embedding permission from AI enrichment permission and records enrichment permission snapshots.
+- V16 adds temporal validity and current-row uniqueness for movie titles, person names, and content attributes, plus source-policy timestamps on semantic document traces.
 - Existing V1–V8 are unchanged.
 
 Run mocked tests and PostgreSQL Testcontainers integration tests:
