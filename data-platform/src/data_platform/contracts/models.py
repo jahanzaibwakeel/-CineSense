@@ -45,6 +45,10 @@ class Credit(Contract):
 
 
 class NormalizedMovie(Contract):
+    # Dataset adapters may need to preserve source text byte-for-byte at the field level.
+    # Provider normalizers remain responsible for their own display normalization.
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+
     provider_key: str = Field(min_length=1, max_length=80)
     provider_movie_id: str = Field(min_length=1, max_length=80)
     title: str = Field(min_length=1, max_length=500)
@@ -68,8 +72,13 @@ class NormalizedMovie(Contract):
     credits_payload_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     external_ids_payload_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     source_uri: str = Field(min_length=1, max_length=1000)
+    provenance_origin: str = Field(default="PROVIDER", pattern="^(PROVIDER|DATASET)$")
+    detail_source_locator: str | None = Field(default=None, max_length=2000)
+    overview_source_locator: str | None = Field(default=None, max_length=2000)
+    overview_payload_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    provenance_locators: dict[str, str] = Field(default_factory=dict)
 
-    @field_validator("title", "original_title", "tagline", "overview", "status")
+    @field_validator("title", "original_title", "tagline", "status")
     @classmethod
     def normalize_whitespace(cls, value: str | None) -> str | None:
         if value is None:

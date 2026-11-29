@@ -18,6 +18,10 @@ test = [
   "pytest>=9.0,<10",
   "testcontainers[postgres]>=4.15,<5",
 ]
+hf = [
+  "transformers>=5.24.1,<6",
+  "torch>=2.5,<3",
+]
 
 [project.scripts]
 cinesense-data = "data_platform.cli.main:main"

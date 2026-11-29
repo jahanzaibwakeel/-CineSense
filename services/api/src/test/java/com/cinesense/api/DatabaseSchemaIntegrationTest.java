@@ -38,7 +38,7 @@ class DatabaseSchemaIntegrationTest {
     @Test
     void migrationsCreateExtensionsTablesAndSearchIndexes() {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM flyway_schema_history WHERE success", Integer.class))
-                .isEqualTo(12);
+                .isEqualTo(16);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_extension WHERE extname IN ('vector', 'pg_trgm')", Integer.class))
                 .isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT to_regclass('movie_titles_normalized_idx') IS NOT NULL", Boolean.class))
@@ -48,6 +48,17 @@ class DatabaseSchemaIntegrationTest {
         assertThat(jdbc.queryForObject("SELECT to_regclass('ingestion_checkpoints') IS NOT NULL", Boolean.class)).isTrue();
         assertThat(jdbc.queryForObject("SELECT to_regclass('movie_text_assertions') IS NOT NULL", Boolean.class)).isTrue();
         assertThat(jdbc.queryForObject("SELECT to_regclass('identity_match_candidates') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('source_usage_permissions') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('enrichment_candidates') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('enrichment_review_events') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('semantic_document_sources') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('embedding_index_checkpoints') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('embedding_index_failures') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('embedding_document_failures') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('movie_titles_normalized_prefix_idx') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('movie_titles_current_assertion_uq') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_constraint WHERE conname='source_usage_permissions_purpose_check'", Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM information_schema.columns WHERE table_name='semantic_document_sources' AND column_name IN ('enrichment_permission_id','enrichment_permission_updated_at','source_policy_updated_at')", Integer.class)).isEqualTo(3);
     }
 
     @Test
