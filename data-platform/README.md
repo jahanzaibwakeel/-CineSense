@@ -114,6 +114,42 @@ Indexing reuses Phase 4 source-use permissions and only includes permitted, curr
 
 Embedding inference packages are optional and are not installed by ordinary tests. No model weights or evaluation labels are included. No ANN index is created until measured catalog-scale recall and latency support one.
 
+## CMU catalog expansion (bounded)
+
+The official archive is `https://www.cs.cmu.edu/~ark/personas/data/MovieSummaries.tar.gz`. On Windows PowerShell, download it into the ignored local cache; the importer extracts only the required corpus files into that cache. CMU ingestion defaults to a read-only database-aware dry run. `--execute --resume` is required to persist a selected set. The expansion performed in November 2026 selected 500 records by deterministic round-robin across decade and first genre, withheld five possible title/year duplicates for review, and inserted 445 new canonical movies alongside the original 50. The local ignored manifest `data-platform/.cache/cmu_movie_summary_corpus/phase8a-selection-manifest.json` records the source hashes and selected IDs.
+
+```powershell
+Set-Location data-platform
+New-Item -ItemType Directory -Force .cache/cmu_movie_summary_corpus/raw | Out-Null
+Invoke-WebRequest -Uri 'https://www.cs.cmu.edu/~ark/personas/data/MovieSummaries.tar.gz' -OutFile '.cache/cmu_movie_summary_corpus/raw/MovieSummaries.tar.gz'
+python -m data_platform.cli cmu ingest --archive .cache/cmu_movie_summary_corpus/raw/MovieSummaries.tar.gz --data-dir .cache/cmu_movie_summary_corpus/extracted --limit 500 --wikidata
+# Review the dry-run output before separately authorizing persistent writes.
+python -m data_platform.cli cmu ingest --archive .cache/cmu_movie_summary_corpus/raw/MovieSummaries.tar.gz --data-dir .cache/cmu_movie_summary_corpus/extracted --limit 500 --wikidata --execute --resume
+python -m data_platform.cli embeddings index --space-id <active-space-uuid> --limit 250 --offset 0 --dry-run
+python -m data_platform.cli embeddings index --space-id <active-space-uuid> --limit 250 --offset 0 --execute
+python -m data_platform.cli embeddings index --space-id <active-space-uuid> --limit 250 --offset 250 --dry-run
+python -m data_platform.cli embeddings index --space-id <active-space-uuid> --limit 250 --offset 250 --execute
+```
+
+The indexer accepts pages up to 250 eligible documents; `--offset` advances through the deterministic eligible order. Re-running a page is idempotent. Exact Freebase-ID reconciliation produced 485 Wikidata QID links, zero ambiguous matches, and ten unmatched records. The existing Wikidata workflow persists exact entity identifiers and statement/reference provenance; it does not yet import other Wikidata claims as movie facts. CMU attribution is retained. An internal source-policy decision is not a legal conclusion about rights or licensing.
+
+## Assertion review and scoped AI-use decisions
+
+After the additive V17 migration has been applied through the approved Flyway process, imported assertions can be reviewed individually. These commands write review decisions or permission decisions only when the explicit command is run; listing, inspection, history, and summary are read-only. A review decision never grants AI-use permission. Permission decisions are separate, scoped by source, source record, movie, or assertion type, and require an explicit policy, reviewer, and rationale.
+
+```powershell
+python -m data_platform.cli assertions pending --source CMU --limit 25
+python -m data_platform.cli assertions inspect --assertion-id <assertion-uuid>
+python -m data_platform.cli assertions review --assertion-id <assertion-uuid> --decision ACCEPT --reviewer '<reviewer>' --rationale '<reason>'
+python -m data_platform.cli assertions history --assertion-id <assertion-uuid>
+python -m data_platform.cli assertions summary
+python -m data_platform.cli permissions history --source CMU
+```
+
+Review one assertion at a time. `ACCEPT` changes its provenance state to `ACCEPTED`; `REJECT` changes it to `REJECTED`; `NEEDS_REVIEW` returns it to `UNREVIEWED`. Concurrent decisions serialize on the provenance row, identical repeated requests are idempotent, and every accepted command is retained in append-only audit history. Enrichment requires an accepted current overview, evidence/provenance, a current source payload, and independent effective `AI_ENRICHMENT` permission. Embedding separately requires `AI_EMBEDDING`; accepted dataset genres remain excluded from semantic documents. Permission revocation immediately makes dependent snapshots ineligible to retrieval, while physical document/vector cleanup is performed only by the explicit indexing cleanup path. No review decisions or AI permission grants are made by migration or by these read-only commands.
+
+V17 deliberately invalidates semantic documents created before scoped assertion and permission snapshots existed: it preserves evidence/provenance, clears derived document text, marks the documents stale/unknown, and deletes their vectors so they must be rebuilt under the new checks. V17 is additive and must be applied before using these workflows. Do not apply it to an operational database without the project’s normal backup and migration approval process.
+
 ## Provenance and data quality
 
 Movie/provider stable IDs anchor source-record identity. Each field/claim creates an evidence row with a field locator and payload SHA-256, then a `PROVIDER` provenance row. Canonical title, date/runtime/language/status/adult/budget/revenue, overview/tagline, genre, country, company, external identifier, person-name and credit claims point to this provenance. The raw response is handled in memory; plot text is stored only in the dedicated canonical text assertion and only after policy acknowledgement. Person IDs are reused across movie credits. TMDB genre IDs map to the existing `genre` category as `tmdb-<id>`.
