@@ -43,3 +43,22 @@ def test_cli_dry_run_does_not_open_database_or_persist(monkeypatch):
     result=cli.run(Namespace(operation="discover",execute=False,limit=5,page=1,language="en-US"))
     assert result["mode"] == "dry-run" and result["fetched"] == 0
     database.assert_not_called()
+
+
+def test_embedding_index_cli_uses_real_transaction_boundaries(monkeypatch):
+    connection = Mock()
+    connection.autocommit = False
+    repository = Mock()
+    pipeline = Mock()
+    pipeline.run.return_value = {"status": "COMPLETED"}
+    monkeypatch.setattr(cli, "database_connection", lambda: connection)
+    monkeypatch.setattr(cli, "EmbeddingRepository", lambda conn: repository)
+    monkeypatch.setattr(cli, "EmbeddingIndexPipeline", lambda conn, provider=None: pipeline)
+
+    result = cli.run_embeddings(Namespace(embedding_operation="index", limit=50, offset=75, space_id="space-id",
+        execute=False, retry_failures=False))
+
+    assert connection.autocommit is True
+    assert result == {"status": "COMPLETED"}
+    pipeline.run.assert_called_once_with("space-id", limit=50, execute=False, retry_failures=False, offset=75)
+    connection.close.assert_called_once()

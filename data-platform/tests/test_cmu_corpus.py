@@ -23,6 +23,17 @@ def test_selection_is_reproducible_and_varied():
     assert len({item.release_date.year // 10 for item in first if item.release_date}) >= 4
 
 
+def test_selection_supports_bounded_500_record_catalog():
+    records = [record(str(index), 1900 + index % 110, f"genre-{index % 12}") for index in range(700)]
+    first = select_varied(iter(records), 500)
+    second = select_varied(iter(records), 500)
+    assert len(first) == 500
+    assert [item.wiki_id for item in first] == [item.wiki_id for item in second]
+    assert len({item.wiki_id for item in first}) == 500
+    with pytest.raises(ValueError, match="1..500"):
+        select_varied(iter(records), 501)
+
+
 def test_normalized_movie_preserves_summary_and_points_to_source_rows():
     item = record("123", 2020, "Drama")
     normalized = item.normalized()

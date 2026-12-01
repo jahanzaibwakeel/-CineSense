@@ -30,6 +30,8 @@ dist/
 data/raw/
 data/processed/
 models/
+!apps/web/app/models/
+!apps/web/app/models/**
 artifacts/
 .cache/
 docs/

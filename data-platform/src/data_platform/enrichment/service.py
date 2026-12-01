@@ -16,7 +16,10 @@ MIN_OVERVIEW_LENGTH = 120
 def input_fingerprint(assertions: list[dict[str, Any]], model_id: str, revision: str,
                       configuration: dict[str, Any], prompt_version: str = PROMPT_VERSION) -> str:
     material = {
-        "assertions": sorted((str(row["id"]), str(row["content_sha256"])) for row in assertions),
+        "assertions": sorted((str(row["id"]), str(row["content_sha256"]),
+                              str(row.get("source_payload_sha256") or ""),
+                              str(row.get("permission_id") or ""),
+                              str(row.get("permission_updated_at") or "")) for row in assertions),
         "model_id": model_id,
         "revision": revision,
         "prompt_version": prompt_version,
@@ -32,7 +35,7 @@ class EnrichmentRepository:
     def inspect(self, movie_id: str) -> dict[str, Any]:
         with self.connection.cursor(row_factory=dict_row) as cur:
             cur.execute("""SELECT m.id::text AS movie_id,
-                count(DISTINCT mta.id) FILTER (WHERE mta.text_type='OVERVIEW' AND length(mta.text_value)>=%s AND sup.policy='PERMITTED' AND cs.content_policy='PERMITTED') AS eligible_assertions,
+                count(DISTINCT mta.id) FILTER (WHERE mta.text_type='OVERVIEW' AND length(mta.text_value)>=%s AND ap.review_state='ACCEPTED' AND sup.policy='PERMITTED' AND cs.content_policy='PERMITTED' AND er.id IS NOT NULL AND msl.source_record_id IS NOT NULL AND sr.payload_sha256 IS NOT NULL) AS eligible_assertions,
                 count(DISTINCT mta.id) FILTER (WHERE mta.text_type='OVERVIEW' AND (sup.policy IS DISTINCT FROM 'PERMITTED' OR cs.content_policy<>'PERMITTED')) AS policy_blocked,
                 count(DISTINCT mta.id) FILTER (WHERE mta.text_type='OVERVIEW' AND sup.policy='PERMITTED' AND cs.content_policy='PERMITTED' AND length(mta.text_value)<%s) AS insufficient_text,
                 coalesce(jsonb_agg(jsonb_build_object('generation_id',eg.id,'status',eg.status,'fingerprint',eg.fingerprint,'started_at',eg.started_at)
@@ -41,8 +44,9 @@ class EnrichmentRepository:
                 LEFT JOIN assertion_provenance ap ON ap.id=mta.provenance_id
                 LEFT JOIN evidence_records er ON er.id=ap.evidence_record_id
                 LEFT JOIN source_records sr ON sr.id=er.source_record_id
+                LEFT JOIN movie_source_links msl ON msl.movie_id=m.id AND msl.source_record_id=sr.id
                 LEFT JOIN catalog_sources cs ON cs.id=sr.catalog_source_id
-                LEFT JOIN source_usage_permissions sup ON sup.catalog_source_id=cs.id AND sup.purpose='AI_ENRICHMENT'
+                LEFT JOIN LATERAL cinesense_effective_usage_permission(cs.id,'AI_ENRICHMENT',sr.id,m.id,'MOVIE_TEXT') sup ON true
                 LEFT JOIN enrichment_generations eg ON eg.movie_id=m.id
                 WHERE m.id=%s GROUP BY m.id""", (MIN_OVERVIEW_LENGTH, MIN_OVERVIEW_LENGTH, movie_id))
             row = cur.fetchone()
@@ -54,25 +58,30 @@ class EnrichmentRepository:
         with self.connection.cursor(row_factory=dict_row) as cur:
             cur.execute("""SELECT m.id::text AS movie_id, array_agg(DISTINCT cs.source_key ORDER BY cs.source_key) AS source_keys
                 FROM movies m JOIN movie_text_assertions mta ON mta.movie_id=m.id AND mta.valid_to IS NULL AND mta.text_type='OVERVIEW'
-                JOIN assertion_provenance ap ON ap.id=mta.provenance_id AND ap.review_state<>'REJECTED'
+                JOIN assertion_provenance ap ON ap.id=mta.provenance_id AND ap.review_state='ACCEPTED'
                 JOIN evidence_records er ON er.id=ap.evidence_record_id JOIN source_records sr ON sr.id=er.source_record_id
+                JOIN movie_source_links msl ON msl.movie_id=m.id AND msl.source_record_id=sr.id
                 JOIN catalog_sources cs ON cs.id=sr.catalog_source_id
-                JOIN source_usage_permissions sup ON sup.catalog_source_id=cs.id AND sup.purpose='AI_ENRICHMENT' AND sup.policy='PERMITTED'
-                WHERE cs.content_policy='PERMITTED' AND length(mta.text_value)>=%s AND (%s::uuid IS NULL OR m.id=%s::uuid)
+                JOIN LATERAL cinesense_effective_usage_permission(cs.id,'AI_ENRICHMENT',sr.id,m.id,'MOVIE_TEXT') sup ON sup.policy='PERMITTED'
+                WHERE cs.content_policy='PERMITTED' AND sr.payload_sha256 IS NOT NULL AND er.id IS NOT NULL
+                  AND mta.valid_from<=now() AND length(mta.text_value)>=%s AND (%s::uuid IS NULL OR m.id=%s::uuid)
                 GROUP BY m.id ORDER BY m.id LIMIT %s""", (MIN_OVERVIEW_LENGTH, movie_id, movie_id, limit))
             return list(cur.fetchall())
 
     def assertions(self, movie_id: str) -> list[dict[str, Any]]:
         with self.connection.cursor(row_factory=dict_row) as cur:
             cur.execute("""SELECT mta.id::text AS id,mta.text_type,mta.locale,mta.text_value,
-                encode(mta.content_sha256,'hex') AS content_sha256,cs.id::text AS source_id,cs.source_key
-                FROM movie_text_assertions mta JOIN assertion_provenance ap ON ap.id=mta.provenance_id AND ap.review_state<>'REJECTED'
+                encode(mta.content_sha256,'hex') AS content_sha256,cs.id::text AS source_id,cs.source_key,
+                sr.id::text AS source_record_id,encode(sr.payload_sha256,'hex') AS source_payload_sha256,
+                sup.id::text AS permission_id,sup.updated_at::text AS permission_updated_at
+                FROM movie_text_assertions mta JOIN assertion_provenance ap ON ap.id=mta.provenance_id AND ap.review_state='ACCEPTED'
                 JOIN evidence_records er ON er.id=ap.evidence_record_id JOIN source_records sr ON sr.id=er.source_record_id
+                JOIN movie_source_links msl ON msl.movie_id=mta.movie_id AND msl.source_record_id=sr.id
                 JOIN catalog_sources cs ON cs.id=sr.catalog_source_id
-                JOIN source_usage_permissions sup ON sup.catalog_source_id=cs.id AND sup.purpose='AI_ENRICHMENT' AND sup.policy='PERMITTED'
+                JOIN LATERAL cinesense_effective_usage_permission(cs.id,'AI_ENRICHMENT',sr.id,mta.movie_id,'MOVIE_TEXT') sup ON sup.policy='PERMITTED'
                 WHERE mta.movie_id=%s AND mta.valid_to IS NULL AND mta.text_type='OVERVIEW'
-                    AND cs.content_policy='PERMITTED' AND length(mta.text_value)>=%s
-                ORDER BY mta.locale,mta.valid_from,mta.id""", (movie_id, MIN_OVERVIEW_LENGTH))
+                AND mta.valid_from<=now() AND cs.content_policy='PERMITTED' AND sr.payload_sha256 IS NOT NULL AND length(mta.text_value)>=%s
+                ORDER BY mta.locale,mta.valid_from,mta.id FOR SHARE OF mta,ap,er,sr,cs""", (movie_id, MIN_OVERVIEW_LENGTH))
             return list(cur.fetchall())
 
     def create_run(self, scope: dict[str, Any]) -> str:
@@ -94,6 +103,15 @@ class EnrichmentRepository:
         assertions = self.assertions(movie_id)
         if not assertions:
             return {"movie_id": movie_id, "status": "skipped", "reason": "no current overview with explicit AI_ENRICHMENT permission and permitted source policy"}
+        # Hold the precise permission rows while this transaction performs inference
+        # and persists candidates. Permission command writes also lock the catalog source.
+        for assertion in assertions:
+            allowed = self.connection.execute("""SELECT 1 FROM source_usage_permissions
+                WHERE id=%s AND catalog_source_id=%s AND purpose='AI_ENRICHMENT' AND policy='PERMITTED'
+                  AND updated_at=%s::timestamptz FOR SHARE""",
+                (assertion["permission_id"], assertion["source_id"], assertion["permission_updated_at"])).fetchone()
+            if allowed is None:
+                return {"movie_id": movie_id, "status": "skipped", "reason": "AI_ENRICHMENT permission changed before inference"}
         fingerprint = input_fingerprint(assertions, provider.model_name, provider.revision, configuration)
         prior = self.connection.execute("SELECT id::text,status,generation_attempt FROM enrichment_generations WHERE movie_id=%s AND fingerprint=%s ORDER BY generation_attempt DESC LIMIT 1", (movie_id, fingerprint)).fetchone()
         if prior and prior[1] != "FAILED":
@@ -105,10 +123,18 @@ class EnrichmentRepository:
             "allowed_content_dimensions": ["nudity", "sexual_content", "sexual_violence", "violence", "gore", "language", "drug_use", "psychological_intensity", "horror_intensity"],
             "source_assertions": [{"assertion_id": r["id"], "type": r["text_type"], "locale": r["locale"], "text": r["text_value"]} for r in assertions],
         }
-        input_hash = hashlib.sha256(canonical_json([(r["id"], r["content_sha256"]) for r in assertions]).encode()).hexdigest()
-        generation = self.connection.execute("""INSERT INTO enrichment_generations(run_id,movie_id,model_version_id,fingerprint,prompt_version,configuration,status,generation_attempt,input_assertion_ids,input_sha256)
-            VALUES (%s,%s,%s,%s,%s,%s,'GENERATED',%s,%s,%s) RETURNING id::text""",
-            (run_id, movie_id, model_version_id, fingerprint, PROMPT_VERSION, json.dumps(configuration), attempt, [r["id"] for r in assertions], input_hash)).fetchone()[0]
+        input_snapshot = [{"assertion_id": r["id"], "content_sha256": r["content_sha256"],
+                           "source_record_id": r["source_record_id"], "source_payload_sha256": r["source_payload_sha256"],
+                           "permission_id": r["permission_id"], "permission_updated_at": r["permission_updated_at"]}
+                          for r in assertions]
+        input_hash = hashlib.sha256(canonical_json(input_snapshot).encode()).hexdigest()
+        permission_snapshot = {r["id"]: {"source_record_id": r["source_record_id"],
+            "source_payload_sha256": r["source_payload_sha256"], "permission_id": r["permission_id"],
+            "permission_updated_at": r["permission_updated_at"]} for r in assertions}
+        generation = self.connection.execute("""INSERT INTO enrichment_generations(run_id,movie_id,model_version_id,fingerprint,prompt_version,configuration,status,generation_attempt,input_assertion_ids,input_sha256,permission_snapshots)
+            VALUES (%s,%s,%s,%s,%s,%s,'GENERATED',%s,%s,%s,%s::jsonb) RETURNING id::text""",
+            (run_id, movie_id, model_version_id, fingerprint, PROMPT_VERSION, json.dumps(configuration), attempt,
+             [r["id"] for r in assertions], input_hash, json.dumps(permission_snapshot))).fetchone()[0]
         try:
             raw = provider.generate(SYSTEM_PROMPT + "\n\n" + canonical_json(model_prompt))
             # JSON/schema validation is a distinct persisted lifecycle stage before checking evidence links.

@@ -39,6 +39,7 @@ class NarrativeConcept(BaseModel):
     value: str = Field(min_length=1, max_length=100)
     source: Literal["explicit", "inferred"] = "explicit"
     confidence: float = Field(ge=0.0, le=1.0)
+    evidence: list[EvidenceSpan] = Field(default_factory=list, max_length=4)
 
 
 class TemporalPreference(BaseModel):
@@ -74,6 +75,7 @@ class Uncertainty(BaseModel):
     target_id: str = Field(min_length=1, max_length=80)
     state: Literal["explicitly_requested", "inferred_with_confidence", "ambiguous", "unknown", "not_present_in_available_catalog_evidence"]
     reason: str = Field(min_length=1, max_length=240)
+    evidence: list[EvidenceSpan] = Field(default_factory=list, max_length=4)
 
 
 class Clarification(BaseModel):
@@ -109,6 +111,7 @@ class InterpretationMetadata(BaseModel):
     model_id: str | None = None
     model_revision: str | None = None
     prompt_version: str | None = None
+    provider: Literal["deterministic", "deterministic-fallback", "transformers", "mock"] = "deterministic"
     validator_version: str = VALIDATOR_VERSION
 
 
@@ -123,6 +126,7 @@ class QueryIntent(BaseModel):
     required_constraints: list[IntentItem] = Field(default_factory=list, max_length=20)
     preferred_attributes: list[IntentItem] = Field(default_factory=list, max_length=20)
     excluded_attributes: list[IntentItem] = Field(default_factory=list, max_length=20)
+    reference_movies: list[IntentItem] = Field(default_factory=list, max_length=8)
     narrative_concepts: list[NarrativeConcept] = Field(default_factory=list, max_length=30)
     temporal_preferences: list[TemporalPreference] = Field(default_factory=list, max_length=8)
     contextual_attributes: ContextualAttributes = Field(default_factory=ContextualAttributes)
@@ -185,12 +189,14 @@ def _item(query: str, kind: str, value: str, label: str, match: re.Match[str] | 
                       operator=operator, numeric_value=numeric_value)
 
 
+_NEGATIVE_CUES = r"(?:no|without|exclude|excluding|avoid|remove|rather\s+than|instead\s+of|but\s+not)"
 _EXCLUSION_PATTERNS = (
-    ("supernatural_horror", "supernatural horror", r"(?:no|without|exclude|excluding|avoid)\s+(?:any\s+)?supernatural\s+horror"),
-    ("horror", "horror", r"(?:no|without|exclude|excluding|avoid)\s+(?:any\s+)?horror"),
-    ("animation", "animated movies", r"(?:no|without|exclude|excluding|avoid)\s+(?:any\s+)?(?:animated\s+movies|animation)"),
-    ("romantic_comedy", "romantic comedies", r"(?:no|without|exclude|excluding|avoid)\s+(?:any\s+)?romantic\s+comed(?:y|ies)"),
-    ("romance", "romance", r"(?:no|without|exclude|excluding|avoid|remove)\s+(?:any\s+)?romance"),
+    ("supernatural_horror", "supernatural horror", rf"{_NEGATIVE_CUES}\s+(?:any\s+)?supernatural\s+horror"),
+    ("supernatural", "supernatural content", rf"{_NEGATIVE_CUES}\s+(?:any\s+)?supernatural(?!\s+horror)(?:\s+(?:elements|content|explanations))?"),
+    ("horror", "horror", rf"{_NEGATIVE_CUES}\s+(?:any\s+)?horror"),
+    ("animation", "animated movies", rf"{_NEGATIVE_CUES}\s+(?:any\s+)?(?:animated\s+movies|animation)"),
+    ("romantic_comedy", "romantic comedies", rf"{_NEGATIVE_CUES}\s+(?:any\s+)?romantic\s+comed(?:y|ies)"),
+    ("romance", "romance", rf"{_NEGATIVE_CUES}\s+(?:(?:any|the)\s+)?romance"),
 )
 
 _PREFERENCES = (
@@ -210,6 +216,12 @@ _PREFERENCES = (
 )
 
 _GENRES = ("thriller", "drama", "horror", "romance", "comedy", "mystery", "animation", "science fiction", "sci-fi")
+_LANGUAGE_CODES = {
+    "arabic": "ar", "chinese": "zh", "dutch": "nl", "english": "en", "french": "fr",
+    "german": "de", "hebrew": "he", "hindi": "hi", "italian": "it", "japanese": "ja",
+    "korean": "ko", "latin": "la", "malayalam": "ml", "polish": "pl", "portuguese": "pt",
+    "russian": "ru", "spanish": "es", "tagalog": "tl", "tamil": "ta", "telugu": "te",
+}
 
 
 def interpret_query(query: str, *, session_id: str | None = None, turn: int = 1) -> QueryIntent:
@@ -223,6 +235,7 @@ def interpret_query(query: str, *, session_id: str | None = None, turn: int = 1)
     clarification: list[Clarification] = []
     genre_values: list[str] = []
     year_from = year_to = None
+    language_values: list[str] = []
     lexical_terms: list[str] = []
     preferred_features: list[str] = []
     hard_exclusions: list[str] = []
@@ -270,16 +283,47 @@ def interpret_query(query: str, *, session_id: str | None = None, turn: int = 1)
         # Only clear request forms promote a genre to required. Otherwise it is
         # a preference; taxonomy words alone never become a hidden hard filter.
         prefix = raw[max(0, match.start() - 55):match.start()]
-        is_required = bool(re.search(r"\b(?:must\s+be|want|looking for|find me)\b", prefix, re.IGNORECASE))
+        uncertain_request = bool(re.search(
+            r"\b(?:maybe|perhaps|possibly|might|could|not sure|not certain|unsure)\b", prefix, re.IGNORECASE
+        ))
+        is_required = (not uncertain_request and bool(re.search(
+            r"\b(?:must\s+be|want|looking for|find me)\b", prefix, re.IGNORECASE
+        )))
         item = _item(raw, "genre", value, display, match, support="unknown")
         (required if is_required else preferred).append(item)
         if is_required:
             hard_filter["genres"] = list(dict.fromkeys([*hard_filter.get("genres", []), display]))
+        elif uncertain_request:
+            uncertainty.append(Uncertainty(target_id=item.id, state="ambiguous",
+                reason=f"The request is uncertain about whether {display} is a requirement.",
+                evidence=item.evidence))
         lexical_terms.append(display)
+
+    language_names = "|".join(sorted((re.escape(name) for name in _LANGUAGE_CODES), key=len, reverse=True))
+    language_match = re.search(
+        rf"(?:\b(?:in|language(?:\s+of)?)\s+(?P<plain>{language_names})(?:[ -]language)?\b|"
+        rf"\b(?P<compound>{language_names})[ -]language\b)", raw, re.IGNORECASE)
+    if language_match:
+        name = (language_match.group("plain") or language_match.group("compound")).casefold()
+        code = _LANGUAGE_CODES[name]
+        language_values.append(code)
+        prefix = raw[max(0, language_match.start() - 65):language_match.start()]
+        explicitly_required = bool(re.search(r"\b(?:must|only|want|looking for|find me)\b", prefix, re.IGNORECASE))
+        item = _item(raw, "language", code, name.title(), language_match, support="supported")
+        if explicitly_required:
+            required.append(item)
+            hard_filter["language"] = code
+        else:
+            preferred.append(item)
+        lexical_terms.append(name.title())
 
     for value, label, pattern, kind in _PREFERENCES:
         match = re.search(pattern, raw, re.IGNORECASE)
         if not match:
+            continue
+        # A concept such as "mystery" may also be recognized as a genre.
+        # Keep one intent item rather than emitting duplicate preference rows.
+        if any(item.value.casefold() == value.casefold() for item in [*required, *preferred, *excluded]):
             continue
         item = _item(raw, kind, value, label, match, support="unknown")
         preferred.append(item)
@@ -289,7 +333,7 @@ def interpret_query(query: str, *, session_id: str | None = None, turn: int = 1)
         if phrase and phrase.casefold() not in {term.casefold() for term in lexical_terms}:
             lexical_terms.append(phrase)
 
-    ambiguous_match = re.search(r"\bnot too\s+(dark|scary|violent)\b", raw, re.IGNORECASE)
+    ambiguous_match = re.search(r"\bnot too\s+(dark|scary|violent|bleak|depressing)\b", raw, re.IGNORECASE)
     if ambiguous_match:
         target = ambiguous_match.group(1).casefold()
         item = _item(raw, "tone_or_content", target, f"Not too {target}", ambiguous_match,
@@ -315,7 +359,8 @@ def interpret_query(query: str, *, session_id: str | None = None, turn: int = 1)
         narrative_concepts=concepts,
         temporal_preferences=([TemporalPreference(operator="before", end_year=year_to)] if year_to else
                               [TemporalPreference(operator="after", start_year=year_from)] if year_from else []),
-        contextual_attributes=ContextualAttributes(genres=genre_values, release_year_from=year_from, release_year_to=year_to),
+        contextual_attributes=ContextualAttributes(genres=genre_values, release_year_from=year_from, release_year_to=year_to,
+                                                   languages=language_values),
         uncertainty=uncertainty, clarification_needs=clarification,
         retrieval_plan=plan,
         interpretation=InterpretationMetadata(status="needs_clarification" if clarification else "ready"),
@@ -358,9 +403,32 @@ def refine_intent(intent: QueryIntent, query: str) -> QueryIntent:
     excluded = list(intent.excluded_attributes)
     changes: list[ContextChange] = []
     normalized = normalize_query(query)
+    replacement = re.search(
+        r"\b(?:replace|swap)\s+(?:the\s+)?(?P<old>[a-z0-9_ -]+?)\s+(?:with|for)\s+(?P<new>[^,.!?]+)",
+        query,
+        re.IGNORECASE,
+    )
+    replaced_value = None
+    if replacement:
+        old_value = normalize_query(replacement.group("old")).strip()
+        new_value = normalize_query(replacement.group("new")).strip()
+        new_value = re.sub(r"^(?:a|an|the)\s+", "", new_value)
+
+        def canonical(value: str) -> str:
+            return normalize_query(value).replace("_", " ").replace("romantic relationship", "romance").replace("romantic comedy", "romance")
+
+        replaced_value = canonical(old_value)
+        for item in list(required) + list(preferred):
+            if canonical(item.value) == replaced_value:
+                if item in required:
+                    required.remove(item)
+                if item in preferred:
+                    preferred.remove(item)
+                changes.append(ContextChange(action="replaced", target=f"{old_value} with {new_value}"[:100], turn=turn))
 
     if "remove romance" in normalized or "remove the romance" in normalized:
-        prior = [item for item in required + preferred if item.value in {"romance", "romantic_relationship", "romantic_comedy"}]
+        romance_values = {"romance", "romantic_relationship", "romantic relationship", "romantic_comedy", "romantic comedy"}
+        prior = [item for item in required + preferred if item.value.casefold() in romance_values]
         for item in prior:
             if item in required:
                 required.remove(item)
@@ -377,9 +445,11 @@ def refine_intent(intent: QueryIntent, query: str) -> QueryIntent:
             changes.append(ContextChange(action="replaced", target=item.value, turn=turn))
 
     for incoming in update.required_constraints:
-        if incoming.kind == "release_year" and required:
-            required = [item for item in required if item.kind != "release_year"]
-            changes.append(ContextChange(action="replaced", target="release_year", turn=turn))
+        if incoming.kind in {"release_year", "language"}:
+            prior_constraints = [item for item in required if item.kind == incoming.kind]
+            if prior_constraints:
+                required = [item for item in required if item.kind != incoming.kind]
+                changes.append(ContextChange(action="replaced", target=incoming.kind, turn=turn))
         required.append(incoming)
         changes.append(ContextChange(action="added", target=incoming.value, turn=turn))
     incoming_preferred_year = [item for item in update.preferred_attributes if item.kind == "release_year"]
@@ -389,6 +459,16 @@ def refine_intent(intent: QueryIntent, query: str) -> QueryIntent:
             required = [item for item in required if item.kind != "release_year"]
             changes.append(ContextChange(action="replaced", target="release_year preference", turn=turn))
     for incoming in update.preferred_attributes:
+        if incoming.kind == "language":
+            prior_languages = [item for item in preferred if item.kind == "language"]
+            if prior_languages:
+                preferred = [item for item in preferred if item.kind != "language"]
+                changes.append(ContextChange(action="replaced", target="language preference", turn=turn))
+            if any(item.kind == "language" for item in required):
+                required = [item for item in required if item.kind != "language"]
+                changes.append(ContextChange(action="replaced", target="language requirement with preference", turn=turn))
+        if replaced_value and normalize_query(incoming.value).replace("_", " ") == replaced_value:
+            continue
         if incoming.value not in {item.value for item in preferred}:
             preferred.append(incoming)
             changes.append(ContextChange(action="added", target=incoming.value, turn=turn))
@@ -416,6 +496,8 @@ def refine_intent(intent: QueryIntent, query: str) -> QueryIntent:
             contextual_values[key] = incoming_values[key]
     if ctx_update.genres:
         contextual_values["genres"] = list(dict.fromkeys([*contextual_values["genres"], *ctx_update.genres]))[:10]
+    if ctx_update.languages:
+        contextual_values["languages"] = list(ctx_update.languages)
     hard_filters = dict(intent.retrieval_plan.hard_filters)
     hard_filters.update(update.retrieval_plan.hard_filters)
     hard_filters.pop("release_year_from", None)
@@ -428,6 +510,11 @@ def refine_intent(intent: QueryIntent, query: str) -> QueryIntent:
                 hard_filters["release_year_from"] = item.numeric_value
     if any(item.kind == "genre" and item.source == "explicit" for item in required):
         hard_filters["genres"] = list(dict.fromkeys(item.display_text for item in required if item.kind == "genre"))
+    required_languages = [item.value for item in required if item.kind == "language"]
+    if required_languages:
+        hard_filters["language"] = required_languages[-1]
+    elif any(item.kind == "language" for item in intent.required_constraints):
+        hard_filters.pop("language", None)
 
     return update.model_copy(update={
         "required_constraints": required,

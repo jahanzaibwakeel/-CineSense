@@ -121,7 +121,11 @@ def test_v15_to_v16_populated_upgrade_preserves_rows_and_temporal_uniqueness():
             assert connection.execute("SELECT count(*) FROM movie_titles WHERE movie_id=%s", (movie_id,)).fetchone()[0] == 2
             assert connection.execute("SELECT count(*) FROM person_names WHERE person_id=%s", (person_id,)).fetchone()[0] == 2
             assert connection.execute("SELECT count(*) FROM content_attribute_assertions WHERE movie_id=%s", (movie_id,)).fetchone()[0] == 2
+            v17 = next(p for p in migrations if p.name.startswith("V17__"))
+            connection.execute(v17.read_text(encoding="utf-8"))
+            assert connection.execute("SELECT source_policy,stale,document_text FROM movie_semantic_documents WHERE id=%s", (doc_id,)).fetchone() == ("UNKNOWN", True, None)
+            assert connection.execute("SELECT count(*) FROM movie_embeddings WHERE semantic_document_id=%s", (doc_id,)).fetchone()[0] == 0
             active_space = EmbeddingRepository(connection).get_space(str(space_id))
             assert RetrievalRepository(connection).semantic([1.0, 0.0], active_space, {}, 10) == []
-            assert EmbeddingRepository(connection).cleanup_ineligible_documents() == 1
+            assert EmbeddingRepository(connection).cleanup_ineligible_documents() == 0
             assert connection.execute("SELECT count(*) FROM movie_embeddings WHERE semantic_document_id=%s", (doc_id,)).fetchone()[0] == 0

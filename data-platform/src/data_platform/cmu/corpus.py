@@ -221,8 +221,8 @@ def iter_records(metadata: Path, summaries: Path, metadata_sha256: str, summary_
 
 def select_varied(records: Iterator[CorpusRecord], limit: int = 50, seed: str = "cinesense-cmu-v1") -> list[CorpusRecord]:
     """Deterministically round-robin by decade and first genre; no popularity ranking."""
-    if not 1 <= limit <= 50:
-        raise ValueError("CMU initial catalog selection is bounded to 1..50 records.")
+    if not 1 <= limit <= 500:
+        raise ValueError("CMU catalog selection is bounded to 1..500 records.")
     buckets: dict[tuple[str, str], list[CorpusRecord]] = {}
     seen: set[str] = set()
     for item in records:

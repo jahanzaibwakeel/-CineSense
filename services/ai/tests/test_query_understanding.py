@@ -24,12 +24,38 @@ class QueryUnderstandingTests(unittest.TestCase):
         self.assertNotIn("supernatural", intent.retrieval_plan.semantic_query)
         self.assertIn("slow-burn", intent.retrieval_plan.semantic_query)
 
+    def test_fallback_handles_supernatural_elements_and_rather_than_exclusions_without_duplicates(self):
+        intent = interpret_query("An intense mystery that stays grounded rather than horror, without supernatural elements")
+
+        self.assertIn("horror", intent.retrieval_plan.hard_exclusions)
+        self.assertIn("supernatural", intent.retrieval_plan.hard_exclusions)
+        self.assertNotIn("horror", [item.value for item in intent.preferred_attributes])
+        self.assertEqual(sum(item.value == "mystery" for item in intent.required_constraints + intent.preferred_attributes), 1)
+
     def test_year_boundary_becomes_inclusive_supported_filter(self):
         intent = interpret_query("Find a thriller released before 2000")
 
         self.assertEqual(intent.contextual_attributes.release_year_to, 1999)
         self.assertEqual(intent.retrieval_plan.hard_filters["release_year_to"], 1999)
         self.assertEqual(intent.required_constraints[-1].numeric_value, 1999)
+
+    def test_supported_language_is_extracted_without_treating_a_preference_as_a_hard_filter(self):
+        required = interpret_query("I want a film in French")
+        self.assertEqual(required.contextual_attributes.languages, ["fr"])
+        self.assertEqual(required.retrieval_plan.hard_filters["language"], "fr")
+        self.assertEqual(next(item for item in required.required_constraints if item.kind == "language").value, "fr")
+
+        preferred = interpret_query("A mystery, preferably in Japanese")
+        self.assertEqual(preferred.contextual_attributes.languages, ["ja"])
+        self.assertNotIn("language", preferred.retrieval_plan.hard_filters)
+        self.assertTrue(any(item.kind == "language" for item in preferred.preferred_attributes))
+
+        initial = interpret_query("I want a film in French")
+        refined = refine_intent(initial, "Preferably in Japanese")
+        self.assertEqual(refined.contextual_attributes.languages, ["ja"])
+        self.assertNotIn("language", refined.retrieval_plan.hard_filters)
+        self.assertFalse(any(item.value == "fr" for item in refined.required_constraints))
+        self.assertTrue(any(item.value == "ja" for item in refined.preferred_attributes))
 
     def test_preferred_year_is_not_a_hard_filter_and_exact_title_stays_searchable(self):
         preferred = interpret_query("A thriller, preferably before 2000")
@@ -57,6 +83,12 @@ class QueryUnderstandingTests(unittest.TestCase):
         self.assertEqual(resolved.interpretation.status, "ready")
         self.assertFalse(resolved.clarification_needs)
         self.assertEqual(resolved.retrieval_plan.hard_exclusions, ["dark"])
+
+    def test_not_too_bleak_remains_ambiguous(self):
+        intent = interpret_query("Something dark, but not too bleak")
+        self.assertEqual(len(intent.clarification_needs), 1)
+        self.assertEqual(intent.uncertainty[0].state, "ambiguous")
+        self.assertEqual(intent.retrieval_plan.hard_exclusions, [])
 
     def test_refinement_preserves_active_requirements_and_removes_romance(self):
         initial = interpret_query("I want a psychological thriller with romance", session_id="b" * 32)

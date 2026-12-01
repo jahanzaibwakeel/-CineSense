@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import re
 from typing import Any
 
 from data_platform.cmu.corpus import CORPUS_URL, LICENSE_URL, README_URL, iter_records, inspect_archive, select_varied
@@ -74,11 +76,69 @@ def resolve_wikidata(prepared: list[tuple[Any, Any]]) -> tuple[dict[str, list[An
     return matches, counts
 
 
+def _load_distinct_manifest(path: str | None, archive_sha256: str, records: list[Any]) -> dict[str, dict[str, Any]]:
+    if not path:
+        return {}
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if payload.get("archive_sha256") != archive_sha256:
+        raise ValueError("Reviewed-distinct manifest archive fingerprint does not match the CMU archive.")
+    if payload.get("decision_basis") != "exact_freebase_to_unique_wikidata_qid_and_distinct_existing_qid":
+        raise ValueError("Reviewed-distinct manifest is missing its exact-ID decision basis.")
+    selected = {record.wiki_id: record for record in records}
+    decisions: dict[str, dict[str, Any]] = {}
+    for item in payload.get("decisions", []):
+        wiki_id = str(item.get("wikipedia_id", ""))
+        record = selected.get(wiki_id)
+        if not record or not record.freebase_id or item.get("freebase_id") != record.freebase_id:
+            raise ValueError(f"Reviewed-distinct decision {wiki_id!r} is not an exact record in this selection.")
+        for key in ("wikidata_qid", "candidate_qid"):
+            if not re.fullmatch(r"Q[1-9][0-9]*", str(item.get(key, ""))):
+                raise ValueError(f"Reviewed-distinct decision {wiki_id!r} has an invalid {key}.")
+        if item["wikidata_qid"] == item["candidate_qid"] or not str(item.get("rationale", "")).strip():
+            raise ValueError(f"Reviewed-distinct decision {wiki_id!r} lacks distinct exact identities or rationale.")
+        if wiki_id in decisions:
+            raise ValueError(f"Reviewed-distinct decision {wiki_id!r} is duplicated.")
+        decisions[wiki_id] = item
+    return decisions
+
+
+def _verify_distinct_candidate(connection: Any, preview: dict[str, Any], decision: dict[str, Any], exact_matches: dict[str, list[Any]], freebase_id: str) -> str:
+    rows = exact_matches.get(freebase_id, [])
+    unique_qids = {row.qid for row in rows}
+    if len(unique_qids) != 1 or next(iter(unique_qids)) != decision["wikidata_qid"]:
+        raise ValueError("Reviewed-distinct record does not have the declared unique exact Wikidata match.")
+    with connection.cursor() as cur:
+        cur.execute("""SELECT DISTINCT mei.movie_id::text
+            FROM movie_external_identifiers mei
+            JOIN assertion_provenance ap ON ap.id=mei.provenance_id
+            JOIN evidence_records er ON er.id=ap.evidence_record_id
+            JOIN source_records sr ON sr.id=er.source_record_id
+            JOIN movie_source_links msl ON msl.movie_id=mei.movie_id AND msl.source_record_id=sr.id
+            JOIN movie_titles mt ON mt.movie_id=mei.movie_id AND mt.title_type='PRIMARY' AND mt.valid_to IS NULL AND mt.valid_from<=now()
+            WHERE mei.identifier_type='wikidata' AND mei.external_id=%s AND mt.title=%s
+              AND sr.external_id=mei.external_id
+              AND (%s::integer IS NULL OR EXISTS (SELECT 1 FROM movie_fact_assertions f WHERE f.movie_id=mei.movie_id
+                   AND f.fact_key='RELEASE_DATE' AND f.valid_to IS NULL AND f.valid_from<=now()
+                   AND extract(year from f.value_date)::integer=%s))""",
+            (decision["candidate_qid"], decision["candidate_title"], decision.get("candidate_release_year"), decision.get("candidate_release_year")))
+        candidate_ids = [row[0] for row in cur.fetchall()]
+    if len(candidate_ids) != 1:
+        raise ValueError("Declared existing candidate QID/title/year does not resolve to one current canonical movie.")
+    candidate_id = candidate_ids[0]
+    duplicate_ids = {row["movie_id"] for row in preview.get("duplicate_candidates", [])}
+    if candidate_id not in duplicate_ids:
+        raise ValueError("Declared exact-ID candidate is not one of the repository's current duplicate candidates.")
+    if len(duplicate_ids) != 1:
+        raise ValueError("More than one fuzzy candidate exists; the reviewed-distinct decision is insufficient.")
+    return candidate_id
+
+
 def run_cmu_ingestion(args: Any) -> dict[str, Any]:
     archive = Path(args.archive).resolve()
     data_dir = Path(args.data_dir).resolve()
     records, inspection = prepare_corpus(archive, data_dir, args.limit)
     archive_sha256 = str(inspection["archive_sha256"])
+    decisions = _load_distinct_manifest(getattr(args, "reviewed_distinct_manifest", None), archive_sha256, records)
     readme = archive.parent / "README.txt"
     if readme.is_file():
         from data_platform.cmu.corpus import _sha_file
@@ -89,15 +149,21 @@ def run_cmu_ingestion(args: Any) -> dict[str, Any]:
     duplicates = []
     for record in records:
         movie = record.normalized()
-        if _internal_duplicate([prior for prior, _ in prepared], movie):
+        if _internal_duplicate([prior for prior, _ in prepared], movie) and record.wiki_id not in decisions:
             duplicates.append({"wikipedia_id": record.wiki_id, "reason": "possible duplicate title/year; human review required"})
             continue
         prepared.append((record, movie))
 
     wikidata_matches: dict[str, list[Any]] = {}
     wiki_results: dict[str, Any] = {"queried": False, "matches": 0, "ambiguous": 0, "unmatched": 0}
-    if args.wikidata:
+    if args.wikidata or decisions:
         wikidata_matches, wiki_results = resolve_wikidata(prepared)
+
+    for record, movie in prepared:
+        decision = decisions.get(record.wiki_id)
+        if decision and (match_status(wikidata_matches.get(record.freebase_id or "", [])) != "MATCHED" or
+                         wikidata_matches[record.freebase_id][0].qid != decision["wikidata_qid"]):
+            raise ValueError(f"Reviewed-distinct record {record.wiki_id} no longer matches its reviewed exact QID.")
 
     if args.offline:
         return {"provider": "cmu", "operation": "ingest", "mode": "offline-dry-run",
@@ -122,9 +188,12 @@ def run_cmu_ingestion(args: Any) -> dict[str, Any]:
             previews = []
             for record, movie in prepared:
                 preview = repo.preview_movie(movie)
+                decision = decisions.get(record.wiki_id)
+                distinct_candidate_id = _verify_distinct_candidate(connection, preview, decision, wikidata_matches, record.freebase_id) if decision else None
                 previews.append({"wikipedia_id": record.wiki_id, "title": movie.title,
                                  "overview_sha256": movie.overview_payload_sha256,
-                                 "overview_characters": len(movie.overview or ""), **preview})
+                                 "overview_characters": len(movie.overview or ""),
+                                 "reviewed_distinct_candidate_id": distinct_candidate_id, **preview})
             return {"provider": "cmu", "operation": "ingest", "mode": "dry-run", "archive_sha256": archive_sha256,
                 "readme_sha256": readme_sha256,
                     "selected": len(records), "eligible_after_local_duplicate_screen": len(prepared),
@@ -171,6 +240,9 @@ def run_cmu_ingestion(args: Any) -> dict[str, Any]:
                 # implicit transaction and this block becomes only a savepoint.
                 with connection.transaction():
                     preview = repo.preview_movie(movie)
+                    decision = decisions.get(record.wiki_id)
+                    distinct_candidate_id = (_verify_distinct_candidate(connection, preview, decision,
+                        wikidata_matches, record.freebase_id) if decision else None)
                     match_args = {}
                     if preview["would"] == "link":
                         locator = f"exact external identifier {preview['match_identifier_type']}={preview['match_identifier_value']}"
@@ -184,7 +256,7 @@ def run_cmu_ingestion(args: Any) -> dict[str, Any]:
                             match_args = None
                     elif preview["would"] == "identity_conflict":
                         raise ValueError("Incoming external identifiers point to different canonical movies; human review required.")
-                    elif preview["duplicate_candidates"]:
+                    elif preview["duplicate_candidates"] and not decision:
                         raise ValueError("Potential canonical match requires human identity review; title-only merging is disabled.")
                     else:
                         match_args = {}
@@ -194,6 +266,18 @@ def run_cmu_ingestion(args: Any) -> dict[str, Any]:
                         outcome = "skipped"
                     else:
                         outcome = repo.ingest_movie(source_id, movie, **match_args)
+                    if distinct_candidate_id:
+                        with connection.cursor() as cur:
+                            cur.execute("""SELECT sr.id FROM source_records sr WHERE sr.catalog_source_id=%s
+                                AND sr.entity_type='MOVIE' AND sr.external_id=%s""", (source_id, movie.provider_movie_id))
+                            incoming_source_id = cur.fetchone()[0]
+                            cur.execute("""UPDATE identity_match_candidates SET review_status='DISMISSED',reviewed_at=now(),
+                                match_signals=match_signals || jsonb_build_object('identity_resolution',%s::jsonb)
+                                WHERE incoming_source_record_id=%s AND candidate_movie_id=%s""",
+                                (json.dumps({"decision_basis":"distinct exact source identities", "incoming_wikidata_qid":decision["wikidata_qid"],
+                                    "candidate_wikidata_qid":decision["candidate_qid"], "rationale":decision["rationale"]}), incoming_source_id, distinct_candidate_id))
+                            if cur.rowcount != 1:
+                                raise ValueError("The exact reviewed identity candidate was not recorded; transaction will roll back.")
                     repo.save_checkpoint(source_id, job_key, index + 1, run_id, record.wiki_id)
                     repo.add_quality_metrics(run_id, {"records_accepted": int(outcome == "inserted"),
                         "records_updated": int(outcome == "updated"), "records_skipped": int(outcome == "skipped")})

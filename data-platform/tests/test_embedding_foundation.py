@@ -2,7 +2,8 @@ import pytest
 
 from data_platform.embeddings.config import EmbeddingSettings, configuration_hash
 from data_platform.embeddings.documents import DocumentInputs, SemanticDocumentBuilder
-from data_platform.embeddings.providers import MockEmbeddingProvider, TransformersEmbeddingProvider, validate_vector
+from data_platform.embeddings.providers import (MockEmbeddingProvider, TransformersEmbeddingProvider,
+                                                normalize_vector, validate_vector)
 
 
 def test_semantic_document_builder_is_stable_and_keeps_unknown_distinct():
@@ -106,3 +107,11 @@ def test_vector_validation_rejects_bad_dimensions_and_nan():
         validate_vector([1.0], 2)
     with pytest.raises(ValueError, match="finite"):
         validate_vector([float("nan")], 1)
+
+
+def test_final_python_embedding_vector_is_renormalized_and_validated():
+    vector = normalize_vector([0.1234567, 0.2345678, 0.3456789], 3)
+    assert len(vector) == 3
+    assert sum(value * value for value in vector) ** 0.5 == pytest.approx(1.0, abs=1e-12)
+    with pytest.raises(ValueError, match="positive finite norm"):
+        normalize_vector([0.0, 0.0], 2)

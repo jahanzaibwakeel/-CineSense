@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { ArrowUpRight, Film, LoaderCircle, RotateCcw, X } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 const EXAMPLES = [
   'A psychological thriller about people manipulating each other',
@@ -55,7 +55,7 @@ function DiscoveryChip({ item, onMove, onRemove }) {
   );
 }
 
-function MovieResult({ movie }) {
+function MovieResult({ movie, onFeedback, feedbackSaved }) {
   return (
     <article className="movie-result">
       <div className="result-index" aria-hidden="true">{String(movie.hybrid_rank).padStart(2, '0')}</div>
@@ -74,6 +74,12 @@ function MovieResult({ movie }) {
           <summary>Evidence and sources</summary>
           <ul>{movie.evidence.map((evidence) => <li key={evidence.evidence_id}>{evidence.source_key} · {evidence.evidence_key}</li>)}</ul>
         </details>}
+        <div className="movie-feedback" aria-label={`Your feedback for ${movie.title}`}>
+          <button type="button" onClick={() => onFeedback(movie, 'LIKE')}>Like</button>
+          <button type="button" onClick={() => onFeedback(movie, 'SAVE')}>Save</button>
+          <button type="button" onClick={() => onFeedback(movie, 'DISMISS')}>Show me fewer like this</button>
+          {feedbackSaved && <span role="status">Feedback saved for this browser.</span>}
+        </div>
       </div>
     </article>
   );
@@ -88,6 +94,22 @@ export default function HomePage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [profileId, setProfileId] = useState('');
+  const [feedbackIds, setFeedbackIds] = useState([]);
+  const requestVersion = useRef(0);
+
+  useEffect(() => {
+    let live = true;
+    Promise.resolve().then(() => {
+      if (!live) return;
+      try {
+        let id = window.localStorage.getItem('cinesense-browser-profile');
+        if (!id) { id = window.crypto.randomUUID(); window.localStorage.setItem('cinesense-browser-profile', id); }
+        setProfileId(id);
+      } catch { setNotice('Browser storage is unavailable; feedback-based discovery will not persist on this device.'); }
+    });
+    return () => { live = false; };
+  }, []);
 
   const groupedItems = useMemo(() => intentItems(intent), [intent]);
   const clarification = intent?.clarification_needs?.[0];
@@ -112,65 +134,85 @@ export default function HomePage() {
   }
 
   async function interpret(text = query) {
+    if (loading) return;
+    const version = ++requestVersion.current;
     setLoading(true); setError(''); setNotice(''); setResults(null);
     try {
       const response = await api('/api/v1/discovery/sessions', { query: text });
+      if (version !== requestVersion.current) return;
       setSessionId(response.session_id);
       setIntent(response.intent);
       setQuery(text);
     } catch (reason) {
-      setError(reason.message);
-    } finally { setLoading(false); }
+      if (version === requestVersion.current) setError(reason.message);
+    } finally { if (version === requestVersion.current) setLoading(false); }
   }
 
   async function search() {
-    if (!sessionId || !intent) return;
+    if (loading || !sessionId || !intent) return;
+    const version = ++requestVersion.current;
     setLoading(true); setError(''); setNotice(''); setResults(null);
     try {
       const saved = await api(`/api/v1/discovery/sessions/${sessionId}/intent`, { intent }, 'PUT');
+      if (version !== requestVersion.current) return;
       setIntent(saved.intent);
       const response = await api(`/api/v1/discovery/sessions/${sessionId}/search`, { intent: saved.intent, limit: 10 });
+      if (version !== requestVersion.current) return;
       setIntent(saved.intent);
       setResults(response);
     } catch (reason) {
-      setError(reason.message);
-    } finally { setLoading(false); }
+      if (version === requestVersion.current) setError(reason.message);
+    } finally { if (version === requestVersion.current) setLoading(false); }
+  }
+
+  async function saveFeedback(movie, feedbackType) {
+    if (!profileId) { setError('Browser-local preference storage is not available.'); return; }
+    try {
+      await api(`/api/v1/catalog/movies/${movie.movie_id}/feedback`, { profileId, feedbackType }, 'PUT');
+      setFeedbackIds((current) => [...new Set([...current, movie.movie_id])]);
+      setNotice('Saved. You can view discoveries based on movies you liked or saved in this browser.');
+    } catch (reason) { setError(reason.message); }
   }
 
   async function resolve(answer) {
-    if (!sessionId || !clarification) return;
+    if (loading || !sessionId || !clarification) return;
+    const version = ++requestVersion.current;
     setLoading(true); setError(''); setNotice('');
     try {
       const response = await api(`/api/v1/discovery/sessions/${sessionId}/clarifications`, {
         clarificationId: clarification.id, answer,
       });
+      if (version !== requestVersion.current) return;
       setIntent(response.intent);
-    } catch (reason) { setError(reason.message); }
-    finally { setLoading(false); }
+    } catch (reason) { if (version === requestVersion.current) setError(reason.message); }
+    finally { if (version === requestVersion.current) setLoading(false); }
   }
 
   async function refine(event) {
     event.preventDefault();
-    if (!sessionId || !refinement.trim()) return;
+    if (loading || !sessionId || !refinement.trim()) return;
+    const version = ++requestVersion.current;
     setLoading(true); setError(''); setNotice(''); setResults(null);
     try {
       const response = await api(`/api/v1/discovery/sessions/${sessionId}/refine`, { query: refinement.trim() });
+      if (version !== requestVersion.current) return;
       setIntent(response.intent);
       setQuery(refinement.trim());
       setRefinement('');
-    } catch (reason) { setError(reason.message); }
-    finally { setLoading(false); }
+    } catch (reason) { if (version === requestVersion.current) setError(reason.message); }
+    finally { if (version === requestVersion.current) setLoading(false); }
   }
 
   function reset() {
-    setQuery(''); setSessionId(null); setIntent(null); setResults(null); setRefinement(''); setError(''); setNotice('');
+    requestVersion.current += 1;
+    setLoading(false); setQuery(''); setSessionId(null); setIntent(null); setResults(null); setRefinement(''); setError(''); setNotice('');
   }
 
   return (
     <main className="shell min-h-screen bg-cine-paper text-cine-ink">
       <nav className="topbar" aria-label="Main navigation">
         <Link className="brand" href="/" aria-label="CineSense home"><span className="brand-mark">C</span>CineSense</Link>
-        <div className="nav-links"><a href="#discover">Discover</a><a href="#how-it-works">How it works</a></div>
+        <div className="nav-links"><a href="#discover">Discover</a><Link href="/similar">Like this</Link><Link href="/for-you">Based on me</Link><a href="#how-it-works">How it works</a><Link href="/evaluation">Evaluate</Link></div>
         <a className="nav-action" href="#discover">Find a film <span aria-hidden="true"><ArrowUpRight size={15} /></span></a>
       </nav>
 
@@ -209,6 +251,11 @@ export default function HomePage() {
         <p className="original-query">“{intent.original_query}”</p>
         {groupedItems.length === 0 ? <p className="quiet-copy">No specific conditions were inferred. Your request remains open to interpretation.</p> :
           <div className="intent-list">{groupedItems.map((item) => <DiscoveryChip key={item.id} item={item} onMove={moveItem} onRemove={removeItem} />)}</div>}
+        {intent.reference_movies?.length > 0 && <section className="reference-movies" aria-labelledby="reference-movies-heading">
+          <p className="eyebrow" id="reference-movies-heading">REFERENCE FILMS</p>
+          <ul>{intent.reference_movies.map((movie) => <li key={movie.id}>{movie.display_text}</li>)}</ul>
+          <p className="quiet-copy">These titles guide similarity; they are not verified catalog matches.</p>
+        </section>}
         {clarification && <div className="clarification" role="group" aria-labelledby="clarification-title">
           <p className="eyebrow">ONE QUICK CLARIFICATION</p><h3 id="clarification-title">{clarification.question}</h3>
           <div className="clarification-actions">
@@ -229,7 +276,7 @@ export default function HomePage() {
           <div><p className="eyebrow">A SHORTLIST, WITH ITS LIMITS</p><h2 id="results-heading">{results.results?.length ? 'Your discoveries' : 'No verified matches yet'}</h2></div>
           <span className="turn-label">{results.retrieval_mode} · {results.latency_ms} ms</span>
         </div>
-        {results.results?.length ? <div className="movie-results">{results.results.map((movie) => <MovieResult key={movie.movie_id} movie={movie} />)}</div> :
+        {results.results?.length ? <div className="movie-results">{results.results.map((movie) => <MovieResult key={movie.movie_id} movie={movie} onFeedback={saveFeedback} feedbackSaved={feedbackIds.includes(movie.movie_id)} />)}</div> :
           <div className="empty-state">
             <div className="empty-icon"><Film size={22} aria-hidden="true" /></div>
             <h3>{results.message || 'The current catalog cannot support a verified match for this request.'}</h3>

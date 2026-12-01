@@ -22,13 +22,16 @@ class EmbeddingIndexPipeline:
         self.repo = EmbeddingRepository(connection)
         self.documents = SemanticDocumentRepository(connection)
 
-    def run(self, space_id: str, *, limit: int, execute: bool, retry_failures: bool = False) -> dict[str, Any]:
+    def run(self, space_id: str, *, limit: int, execute: bool, retry_failures: bool = False,
+            offset: int = 0) -> dict[str, Any]:
         if not 1 <= limit <= 250:
             raise ValueError("--limit must be between 1 and 250.")
+        if offset < 0:
+            raise ValueError("--offset must be non-negative.")
         space = self.repo.get_space(space_id, active=True)
         config = EmbeddingSettings.from_space(space)
-        keys = self.documents.eligible_keys(limit, locale=config.document_locale)
-        permission_skips = self.documents.permission_skips(limit, locale=config.document_locale)
+        keys = self.documents.eligible_keys(limit, locale=config.document_locale, offset=offset)
+        permission_skips = self.documents.permission_skips(limit, locale=config.document_locale, offset=offset)
         previews = []
         changed = 0
         for movie_id, locale in keys:
@@ -55,7 +58,7 @@ class EmbeddingIndexPipeline:
             raise RuntimeError("An embedding provider is required for --execute.")
 
         revoked = self.repo.cleanup_ineligible_documents()
-        run_id, resumed = self._start_or_resume_run(space_id, limit, retry_failures)
+        run_id, resumed = self._start_or_resume_run(space_id, limit, retry_failures, offset)
         document_ids: list[str] = []
         document_failures = 0
         generated = 0
@@ -148,19 +151,20 @@ class EmbeddingIndexPipeline:
                 "failed": failed + document_failures,
                 "status": run_status}
 
-    def _start_or_resume_run(self, space_id: str, limit: int, retry_failures: bool) -> tuple[str, bool]:
+    def _start_or_resume_run(self, space_id: str, limit: int, retry_failures: bool,
+                             offset: int = 0) -> tuple[str, bool]:
         with self.connection.transaction():
             with self.connection.cursor() as cur:
                 cur.execute("""SELECT c.run_id::text,r.status FROM embedding_index_checkpoints c
                     JOIN ingestion_runs r ON r.id=c.run_id WHERE c.embedding_space_id=%s FOR UPDATE""", (space_id,))
                 checkpoint = cur.fetchone()
                 if checkpoint and checkpoint[1] == "RUNNING":
-                    cur.execute("UPDATE ingestion_runs SET requested_scope=%s WHERE id=%s", (json.dumps({"space_id": space_id, "limit": limit, "retry_failures": retry_failures}), checkpoint[0]))
+                    cur.execute("UPDATE ingestion_runs SET requested_scope=%s WHERE id=%s", (json.dumps({"space_id": space_id, "limit": limit, "offset": offset, "retry_failures": retry_failures}), checkpoint[0]))
                     # The checkpoint is a progress marker. Recovery rebuilds the
                     # bounded eligible set and safely rescans it idempotently.
                     return checkpoint[0], True
                 cur.execute("INSERT INTO ingestion_runs(catalog_source_id,job_type,status,requested_scope) VALUES (NULL,'INDEX','RUNNING',%s) RETURNING id::text",
-                            (json.dumps({"space_id": space_id, "limit": limit, "retry_failures": retry_failures}),))
+                            (json.dumps({"space_id": space_id, "limit": limit, "offset": offset, "retry_failures": retry_failures}),))
                 run_id = cur.fetchone()[0]
                 cur.execute("""INSERT INTO embedding_index_checkpoints(embedding_space_id,run_id,last_document_id)
                     VALUES (%s,%s,NULL) ON CONFLICT(embedding_space_id) DO UPDATE SET run_id=excluded.run_id,last_document_id=NULL,updated_at=now()""",
@@ -195,13 +199,17 @@ class EmbeddingIndexPipeline:
         # Stable policy-row ordering avoids introducing cross-source lock inversions.
         self.connection.execute("""SELECT cs.id,sup.id FROM semantic_document_sources sds
             JOIN catalog_sources cs ON cs.id=sds.catalog_source_id
-            JOIN source_usage_permissions sup ON sup.id=sds.source_usage_permission_id AND sup.catalog_source_id=sds.catalog_source_id
+            JOIN jsonb_each(sds.permission_snapshots) ps ON true
+            JOIN source_usage_permissions sup ON sup.id=(ps.value->>'id')::uuid AND sup.catalog_source_id=sds.catalog_source_id
             WHERE sds.semantic_document_id=%s ORDER BY cs.id,sup.id FOR SHARE OF cs,sup""", (document_id,)).fetchall()
         self.connection.execute("""SELECT ep.id FROM semantic_document_sources sds
-            JOIN source_usage_permissions ep ON ep.id=sds.enrichment_permission_id
+            JOIN jsonb_each(sds.enrichment_permission_snapshots) ps ON true
+            JOIN source_usage_permissions ep ON ep.id=(ps.value->>'id')::uuid
                 AND ep.catalog_source_id=sds.catalog_source_id
-            WHERE sds.semantic_document_id=%s AND sds.enrichment_permission_id IS NOT NULL
-            ORDER BY ep.id FOR SHARE OF ep""", (document_id,)).fetchall()
+            WHERE sds.semantic_document_id=%s ORDER BY ep.id FOR SHARE OF ep""", (document_id,)).fetchall()
+        self.connection.execute("""SELECT ap.id FROM semantic_document_assertions da
+            JOIN assertion_provenance ap ON ap.id=da.provenance_id
+            WHERE da.semantic_document_id=%s ORDER BY ap.id FOR SHARE OF ap""", (document_id,)).fetchall()
         count = self.connection.execute("""SELECT count(*) FROM semantic_document_sources sds
             JOIN source_records sr ON sr.id=sds.source_record_id AND sr.catalog_source_id=sds.catalog_source_id
             JOIN catalog_sources cs ON cs.id=sds.catalog_source_id
@@ -209,14 +217,28 @@ class EmbeddingIndexPipeline:
             WHERE sds.semantic_document_id=%s AND cs.content_policy='PERMITTED'
               AND sup.purpose='AI_EMBEDDING' AND sup.policy='PERMITTED'
               AND cs.updated_at=sds.source_policy_updated_at
-              AND sup.updated_at=sds.permission_updated_at AND sr.payload_sha256 IS NOT DISTINCT FROM sds.source_payload_sha256""", (document_id,)).fetchone()[0]
+              AND sup.updated_at=sds.permission_updated_at AND sr.payload_sha256 IS NOT DISTINCT FROM sds.source_payload_sha256
+              AND sds.permission_snapshots<>'{}'::jsonb
+              AND NOT EXISTS (SELECT 1 FROM jsonb_each(sds.permission_snapshots) ps
+                LEFT JOIN LATERAL cinesense_effective_usage_permission(sds.catalog_source_id,'AI_EMBEDDING',sds.source_record_id,
+                    (SELECT movie_id FROM movie_semantic_documents WHERE id=sds.semantic_document_id),ps.key) ep ON true
+                WHERE ep.id IS NULL OR ep.policy<>'PERMITTED' OR ep.id::text<>ps.value->>'id' OR ep.updated_at::text<>ps.value->>'updated_at')
+              AND NOT EXISTS (SELECT 1 FROM jsonb_each(sds.enrichment_permission_snapshots) ps
+                LEFT JOIN LATERAL cinesense_effective_usage_permission(sds.catalog_source_id,'AI_ENRICHMENT',sds.source_record_id,
+                    (SELECT movie_id FROM movie_semantic_documents WHERE id=sds.semantic_document_id),ps.key) ep ON true
+                WHERE ep.id IS NULL OR ep.policy<>'PERMITTED' OR ep.id::text<>ps.value->>'id' OR ep.updated_at::text<>ps.value->>'updated_at')""", (document_id,)).fetchone()[0]
         count += self.connection.execute("""SELECT count(*) FROM semantic_document_sources sds WHERE sds.semantic_document_id=%s
             AND sds.enrichment_permission_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM source_usage_permissions ep
               WHERE ep.id=sds.enrichment_permission_id AND ep.catalog_source_id=sds.catalog_source_id
                 AND ep.purpose='AI_ENRICHMENT' AND ep.policy='PERMITTED'
                 AND ep.updated_at=sds.enrichment_permission_updated_at)""", (document_id,)).fetchone()[0]
         expected = self.connection.execute("SELECT count(*) FROM semantic_document_sources WHERE semantic_document_id=%s", (document_id,)).fetchone()[0]
-        return expected > 0 and count == expected
+        assertion_counts = self.connection.execute("""SELECT count(*) AS expected,
+            count(*) FILTER (WHERE cinesense_assertion_snapshot_current(sd.movie_id,da.assertion_type,da.assertion_id,
+                da.provenance_id,da.evidence_record_id,da.source_record_id,da.origin_snapshot,da.review_state_snapshot)) AS current
+            FROM semantic_document_assertions da JOIN movie_semantic_documents sd ON sd.id=da.semantic_document_id
+            WHERE da.semantic_document_id=%s""", (document_id,)).fetchone()
+        return expected > 0 and count == expected and assertion_counts[0] > 0 and assertion_counts[0] == assertion_counts[1]
 
     def _invalidate_document(self, document_id: str) -> None:
         self.connection.execute("DELETE FROM movie_embeddings WHERE semantic_document_id=%s", (document_id,))

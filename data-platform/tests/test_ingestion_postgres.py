@@ -11,6 +11,7 @@ from testcontainers.community.postgres import PostgresContainer
 
 from data_platform.normalization.tmdb import normalize_movie
 from data_platform.persistence.ingestion_repository import IngestionRepository
+from data_platform.persistence.review_repository import AssertionReviewRepository, PermissionDecisionRepository
 from data_platform.cmu.corpus import CorpusRecord
 from data_platform.enrichment.providers import MockModelProvider
 from data_platform.enrichment.service import EnrichmentRepository
@@ -22,6 +23,8 @@ from data_platform.embeddings.repository import EmbeddingRepository
 from data_platform.retrieval.repository import RetrievalRepository
 from data_platform.retrieval.contracts import RetrievalRequest
 from data_platform.retrieval.service import RetrievalService
+from data_platform.persistence.wikidata_repository import WikidataAssertionRepository
+from data_platform.cmu.wikidata import WikidataMovieClaim
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -260,6 +263,81 @@ def test_wikidata_persists_all_distinct_exact_evidence_without_relinking(db_conn
         assert conn.execute("SELECT count(*) FROM assertion_provenance ap JOIN evidence_records er ON er.id=ap.evidence_record_id JOIN source_records sr ON sr.id=er.source_record_id WHERE sr.catalog_source_id=%s AND sr.external_id='Q42' AND ap.origin='DATASET'", (qid_source,)).fetchone()[0] == 2
 
 
+def test_wikidata_structured_claims_are_idempotent_and_keep_statement_provenance(db_connection):
+    with psycopg.connect(db_connection) as conn:
+        repo = IngestionRepository(conn)
+        with conn.transaction():
+            cmu = repo.ensure_cmu_source()
+            item = CorpusRecord("993", "/m/exact-993", "Structured Fixture", None, (), "A source plot.",
+                                "a"*64, "b"*64, 1, 1, "c"*64, "d"*64, "e"*64).normalized()
+            repo.ingest_movie(cmu, item)
+            movie_id = conn.execute("""SELECT msl.movie_id::text FROM movie_source_links msl
+                JOIN source_records sr ON sr.id=msl.source_record_id WHERE sr.catalog_source_id=%s AND sr.external_id='993'""", (cmu,)).fetchone()[0]
+            wikidata = repo.ensure_wikidata_source()
+            repo.attach_wikidata_matches(wikidata, movie_id, "/m/exact-993", "Q424242",
+                [("https://www.wikidata.org/entity/statement/Q424242-s1", "https://www.wikidata.org/reference/r1")])
+        claims = [WikidataMovieClaim("P577", "+2001-01-02T00:00:00Z", None, None,
+                    "https://www.wikidata.org/entity/statement/Q424242-s2", ("https://www.wikidata.org/reference/r2",), time_precision=11),
+                  WikidataMovieClaim("P364", "https://www.wikidata.org/entity/Q1860", "Q1860", "English",
+                    "https://www.wikidata.org/entity/statement/Q424242-s3", ("https://www.wikidata.org/reference/r3",), iso_code="en"),
+                  WikidataMovieClaim("P136", "https://www.wikidata.org/entity/Q8261", "Q8261", "drama",
+                    "https://www.wikidata.org/entity/statement/Q424242-s4", ("https://www.wikidata.org/reference/r4",)),
+                  WikidataMovieClaim("P57", "https://www.wikidata.org/entity/Q12345", "Q12345", "Fixture Director",
+                    "https://www.wikidata.org/entity/statement/Q424242-s5", ("https://www.wikidata.org/reference/r5",)),
+                  WikidataMovieClaim("P161", "https://www.wikidata.org/entity/Q54321", "Q54321", "Fixture Cast",
+                    "https://www.wikidata.org/entity/statement/Q424242-s6", ("https://www.wikidata.org/reference/r6",))]
+        with conn.transaction():
+            first = WikidataAssertionRepository(conn).persist_movie_claims("Q424242", claims, "2026-01-01T00:00:00Z")
+        with conn.transaction():
+            second = WikidataAssertionRepository(conn).persist_movie_claims("Q424242", claims, "2026-01-01T00:00:00Z")
+        assert first["release_dates"] == 1 and first["languages"] == 1
+        assert first["genres"] == 1 and first["directors"] == 1 and first["cast_skipped"] == 1
+        assert second["unchanged"] is True
+        assert conn.execute("SELECT value_date FROM movie_fact_assertions WHERE movie_id=%s AND fact_key='RELEASE_DATE' AND valid_to IS NULL", (movie_id,)).fetchone()[0].isoformat() == "2001-01-02"
+        assert conn.execute("SELECT value_text FROM movie_fact_assertions WHERE movie_id=%s AND fact_key='ORIGINAL_LANGUAGE' AND valid_to IS NULL", (movie_id,)).fetchone()[0] == "en"
+        assert conn.execute("SELECT count(*) FROM movie_taxonomy_assertions mta JOIN assertion_provenance ap ON ap.id=mta.provenance_id WHERE mta.movie_id=%s AND ap.origin='DATASET' AND mta.valid_to IS NULL", (movie_id,)).fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM movie_credits WHERE movie_id=%s AND credit_type='CREW' AND job='Director' AND valid_to IS NULL", (movie_id,)).fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM person_names WHERE name='Fixture Director'").fetchone()[0] == 1
+        assert conn.execute("""SELECT count(*) FROM evidence_records er JOIN source_records sr ON sr.id=er.source_record_id
+            WHERE sr.catalog_source_id=%s AND sr.external_id='Q424242' AND position('statement=' in er.locator)>0""", (wikidata,)).fetchone()[0] == 6
+        assert conn.execute("SELECT count(*) FROM source_usage_permissions WHERE catalog_source_id=%s", (wikidata,)).fetchone()[0] == 0
+
+
+def test_wikidata_cli_commits_checkpoint_and_claims_after_initial_read(monkeypatch, db_connection):
+    from argparse import Namespace
+    import data_platform.cli.main as cli
+    claim = WikidataMovieClaim("P577", "+2004-03-04T00:00:00Z", None, None,
+        "https://www.wikidata.org/entity/statement/Q424243-s1", ("https://www.wikidata.org/reference/r1",), time_precision=11)
+
+    class StubWikidataClient:
+        def __init__(self, **_kwargs): pass
+        def structured_movie_claims(self, qids, *, batch_size):
+            return {qid: {"modified_at": "2026-01-01T00:00:00Z", "claims": [claim]} for qid in qids}
+        def close(self): pass
+
+    monkeypatch.setattr(cli, "database_connection", lambda: psycopg.connect(db_connection))
+    monkeypatch.setattr(cli, "WikidataClient", StubWikidataClient)
+    with psycopg.connect(db_connection) as conn:
+        repo = IngestionRepository(conn)
+        with conn.transaction():
+            cmu = repo.ensure_cmu_source()
+            item = CorpusRecord("994", "/m/exact-994", "CLI Fixture", None, (), "Plot.",
+                "a"*64, "b"*64, 1, 1, "c"*64, "d"*64, "e"*64).normalized()
+            repo.ingest_movie(cmu, item)
+            movie_id = conn.execute("""SELECT movie_id::text FROM movie_source_links msl JOIN source_records sr
+                ON sr.id=msl.source_record_id WHERE sr.catalog_source_id=%s AND sr.external_id='994'""", (cmu,)).fetchone()[0]
+            wikidata = repo.ensure_wikidata_source()
+            repo.attach_wikidata_matches(wikidata, movie_id, "/m/exact-994", "Q424243",
+                [("https://www.wikidata.org/entity/statement/Q424243-s0", "https://www.wikidata.org/reference/r0")])
+
+    result = cli.run_wikidata(Namespace(wikidata_operation="enrich", limit=50, offset=0, execute=True, resume=True))
+    assert result["status"] == "COMPLETED" and result["processed"] == 1
+    with psycopg.connect(db_connection) as conn:
+        assert conn.execute("SELECT count(*) FROM movie_fact_assertions WHERE fact_key='RELEASE_DATE' AND value_date='2004-03-04'").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM ingestion_checkpoints WHERE job_key='wikidata-structured-claims-v1:0'").fetchone()[0] == 1
+        assert conn.execute("SELECT status,records_updated,records_failed FROM ingestion_runs WHERE id=%s", (result["run_id"],)).fetchone() == ("COMPLETED", 1, 0)
+
+
 def test_semantic_document_excludes_historical_future_and_rejected_assertions(db_connection):
     with psycopg.connect(db_connection) as conn:
         repo = IngestionRepository(conn)
@@ -307,10 +385,22 @@ def test_enrichment_requires_purpose_permission_and_human_review(db_connection):
         movie_id = conn.execute("SELECT movie_id::text FROM movie_source_links LIMIT 1").fetchone()[0]
         enrichment = EnrichmentRepository(conn)
         assert enrichment.eligible_movies(10) == []
+        unreviewed_id = conn.execute("SELECT id FROM movie_text_assertions WHERE movie_id=%s AND text_type='OVERVIEW' AND valid_to IS NULL", (movie_id,)).fetchone()[0]
+        review_repo = AssertionReviewRepository(conn)
+        with conn.transaction():
+            accepted = review_repo.review(str(unreviewed_id), "ACCEPT", "reviewer-1", "Reviewed sourced overview")
+        assert accepted["previous_state"] == "UNREVIEWED" and accepted["new_state"] == "ACCEPTED"
+        assert enrichment.eligible_movies(10) == []
         with conn.transaction():
             conn.execute("INSERT INTO source_usage_permissions(catalog_source_id,purpose,policy,terms_uri,reviewed_on,reviewed_by,rationale) VALUES (%s,'AI_ENRICHMENT','PERMITTED','https://example.test/ai-terms',CURRENT_DATE,'reviewer','Explicitly reviewed test permission')", (source_id,))
             category_id = conn.execute("SELECT id FROM taxonomy_categories WHERE category_key='theme'").fetchone()[0]
             conn.execute("INSERT INTO taxonomy_terms(category_id,term_key,display_name) VALUES (%s,'resilience','Resilience')", (category_id,))
+        assert len(enrichment.eligible_movies(10)) == 1
+        with conn.transaction():
+            review_repo.review(str(unreviewed_id), "REJECT", "reviewer-2", "Rejected after evidence review")
+        assert enrichment.eligible_movies(10) == []
+        with conn.transaction():
+            review_repo.review(str(unreviewed_id), "ACCEPT", "reviewer-3", "Reaccepted after second review")
         assert len(enrichment.eligible_movies(10)) == 1
         assertion_id = enrichment.assertions(movie_id)[0]["id"]
         output["candidates"][0]["evidence"][0]["assertion_id"] = assertion_id
@@ -329,6 +419,111 @@ def test_enrichment_requires_purpose_permission_and_human_review(db_connection):
         assert conn.execute("SELECT count(*) FROM enrichment_review_events WHERE candidate_id=%s", (candidate_id,)).fetchone()[0] == 1
 
 
+def test_assertion_review_is_scoped_audited_and_idempotent(db_connection):
+    with psycopg.connect(db_connection) as conn:
+        ingestion = IngestionRepository(conn)
+        with conn.transaction():
+            source_id = ingestion.ensure_source(policy="PERMITTED", attribution="fixture", terms_url="https://example.test/terms")
+            ingestion.ingest_movie(source_id, movie(title="Review Fixture", provider_id=8800777))
+            movie_id, source_record_id = conn.execute("""SELECT msl.movie_id::text,sr.id::text FROM movie_source_links msl
+                JOIN source_records sr ON sr.id=msl.source_record_id WHERE sr.catalog_source_id=%s AND sr.external_id='8800777'""", (source_id,)).fetchone()
+            title_id, title_prov = conn.execute("""SELECT id::text,provenance_id FROM movie_titles
+                WHERE movie_id=%s AND title_type='PRIMARY' AND valid_to IS NULL""", (movie_id,)).fetchone()
+            overview_id, overview_prov = conn.execute("""SELECT id::text,provenance_id FROM movie_text_assertions
+                WHERE movie_id=%s AND text_type='OVERVIEW' AND valid_to IS NULL""", (movie_id,)).fetchone()
+            genre_id, genre_prov = conn.execute("""SELECT a.id::text,a.provenance_id FROM movie_taxonomy_assertions a
+                JOIN taxonomy_terms t ON t.id=a.taxonomy_term_id JOIN taxonomy_categories c ON c.id=t.category_id
+                WHERE a.movie_id=%s AND c.category_key='genre' LIMIT 1""", (movie_id,)).fetchone()
+            conn.execute("UPDATE assertion_provenance SET origin='DATASET',review_state='UNREVIEWED' WHERE id=ANY(%s::uuid[])",
+                         ([title_prov, overview_prov, genre_prov],))
+        repository = AssertionReviewRepository(conn)
+        assert len(repository.pending(25, source="tmdb")) == 3
+        assert repository.inspect(title_id)["evidence_record_id"]
+        with conn.transaction():
+            title_result = repository.review(title_id, "ACCEPT", "catalog-reviewer", "Title matches cited source")
+            overview_result = repository.review(overview_id, "REJECT", "catalog-reviewer", "Overview conflicts with evidence")
+            genre_result = repository.review(genre_id, "NEEDS_REVIEW", "catalog-reviewer", "Genre mapping requires review")
+            repeated = repository.review(title_id, "ACCEPT", "catalog-reviewer", "Title matches cited source")
+        assert not title_result["idempotent"] and repeated["idempotent"]
+        assert overview_result["new_state"] == "REJECTED"
+        assert genre_result["new_state"] == "UNREVIEWED"
+        history = repository.history(title_id)
+        assert len(history) == 1
+        assert history[0]["previous_state"] == "UNREVIEWED" and history[0]["new_state"] == "ACCEPTED"
+        assert history[0]["reviewer"] == "catalog-reviewer" and history[0]["rationale"]
+        assert history[0]["source_record_id"] == source_record_id
+        assert conn.execute("SELECT count(*) FROM assertion_review_events WHERE movie_id=%s", (movie_id,)).fetchone()[0] == 3
+        assert conn.execute("SELECT count(*) FROM source_usage_permissions WHERE catalog_source_id=%s", (source_id,)).fetchone()[0] == 0
+
+
+def test_concurrent_assertion_reviews_serialize_and_keep_both_transitions(db_connection):
+    with psycopg.connect(db_connection) as setup:
+        ingestion = IngestionRepository(setup)
+        with setup.transaction():
+            source = ingestion.ensure_source(policy="PERMITTED", attribution="fixture", terms_url="https://example.test/terms")
+            ingestion.ingest_movie(source, movie(provider_id=8800788))
+            assertion_id, provenance_id = setup.execute("""SELECT a.id::text,a.provenance_id FROM movie_text_assertions a
+                JOIN movie_source_links l ON l.movie_id=a.movie_id JOIN source_records sr ON sr.id=l.source_record_id
+                WHERE sr.external_id='8800788' AND a.text_type='OVERVIEW' AND a.valid_to IS NULL""").fetchone()
+            setup.execute("UPDATE assertion_provenance SET origin='DATASET',review_state='UNREVIEWED' WHERE id=%s", (provenance_id,))
+    first = psycopg.connect(db_connection)
+    second = psycopg.connect(db_connection)
+    second_started = threading.Event()
+    finished = threading.Event()
+    output = []
+    try:
+        with first.transaction():
+            first_result = AssertionReviewRepository(first).review(assertion_id, "ACCEPT", "reviewer-a", "First decision accepted")
+
+            def competing_review():
+                second_started.set()
+                with second.transaction():
+                    output.append(AssertionReviewRepository(second).review(
+                        assertion_id, "REJECT", "reviewer-b", "Second reviewer disagrees"))
+                finished.set()
+
+            worker = threading.Thread(target=competing_review, daemon=True)
+            worker.start()
+            assert second_started.wait(2)
+            time.sleep(0.2)
+            assert not finished.is_set(), "second reviewer should wait for the provenance row lock"
+        worker.join(timeout=5)
+        assert finished.is_set()
+        assert first_result["previous_state"] == "UNREVIEWED"
+        assert output[0]["previous_state"] == "ACCEPTED"
+        assert output[0]["new_state"] == "REJECTED"
+        history = AssertionReviewRepository(second).history(assertion_id)
+        assert [(row["previous_state"], row["new_state"]) for row in history] == [
+            ("UNREVIEWED", "ACCEPTED"), ("ACCEPTED", "REJECTED")]
+    finally:
+        first.close()
+        second.close()
+
+
+def test_scoped_permission_resolution_and_revocation_history(db_connection):
+    with psycopg.connect(db_connection) as conn:
+        ingestion = IngestionRepository(conn)
+        with conn.transaction():
+            source = ingestion.ensure_source(policy="PERMITTED", attribution="fixture", terms_url="https://example.test/terms")
+            ingestion.ingest_movie(source, movie(provider_id=8800881))
+            ingestion.ingest_movie(source, movie(title="Second", provider_id=8800882))
+            first_record, first_movie = conn.execute("""SELECT sr.id::text,msl.movie_id::text FROM source_records sr
+                JOIN movie_source_links msl ON msl.source_record_id=sr.id WHERE sr.catalog_source_id=%s AND sr.external_id='8800881'""", (source,)).fetchone()
+            second_record, second_movie = conn.execute("""SELECT sr.id::text,msl.movie_id::text FROM source_records sr
+                JOIN movie_source_links msl ON msl.source_record_id=sr.id WHERE sr.catalog_source_id=%s AND sr.external_id='8800882'""", (source,)).fetchone()
+            permissions = PermissionDecisionRepository(conn)
+            permissions.decide(source_key="tmdb", purpose="AI_EMBEDDING", policy="PERMITTED", scope_type="SOURCE_RECORD",
+                source_record_id=first_record, reviewer="reviewer", rationale="Scoped fixture decision")
+        assert conn.execute("SELECT policy FROM cinesense_effective_usage_permission(%s,'AI_EMBEDDING',%s,%s,'MOVIE_TEXT')", (source, first_record, first_movie)).fetchone()[0] == "PERMITTED"
+        assert conn.execute("SELECT count(*) FROM cinesense_effective_usage_permission(%s,'AI_EMBEDDING',%s,%s,'MOVIE_TEXT')", (source, second_record, second_movie)).fetchone()[0] == 0
+        with conn.transaction():
+            permissions.decide(source_key="tmdb", purpose="AI_EMBEDDING", policy="PROHIBITED", scope_type="SOURCE_RECORD",
+                source_record_id=first_record, reviewer="reviewer", rationale="Revoked test permission")
+        assert conn.execute("SELECT policy FROM cinesense_effective_usage_permission(%s,'AI_EMBEDDING',%s,%s,'MOVIE_TEXT')", (source, first_record, first_movie)).fetchone()[0] == "PROHIBITED"
+        events = conn.execute("SELECT previous_policy,new_policy FROM source_usage_permission_events ORDER BY decided_at,id").fetchall()
+        assert events == [(None, "PERMITTED"), ("PERMITTED", "PROHIBITED")]
+
+
 def test_embedding_index_is_incremental_permission_gated_and_retrievable(db_connection):
     with psycopg.connect(db_connection) as conn:
         ingestion = IngestionRepository(conn)
@@ -336,6 +531,7 @@ def test_embedding_index_is_incremental_permission_gated_and_retrievable(db_conn
             source_id = ingestion.ensure_source(policy="PERMITTED", attribution="test", terms_url="https://example.test/terms")
             ingestion.ingest_movie(source_id, movie(title="Jazzy Arrival", cast_name="Rajab", provider_id=8800456))
             movie_id = conn.execute("SELECT movie_id::text FROM movie_source_links WHERE source_record_id IN (SELECT id FROM source_records WHERE catalog_source_id=%s)", (source_id,)).fetchone()[0]
+            conn.execute("UPDATE assertion_provenance SET origin='DATASET',review_state='ACCEPTED' WHERE id=(SELECT provenance_id FROM movie_text_assertions WHERE movie_id=%s AND text_type='OVERVIEW' AND valid_to IS NULL)", (movie_id,))
             documents = SemanticDocumentRepository(conn)
             assert documents.eligible_keys(10, locale="en-US") == []
             assert documents.permission_skips(10, locale="en-US") == 1
@@ -351,6 +547,14 @@ def test_embedding_index_is_incremental_permission_gated_and_retrievable(db_conn
             model_id = conn.execute("INSERT INTO model_versions(provider,model_name,immutable_revision,task) VALUES ('test','pending-annotation','revision','classification') RETURNING id").fetchone()[0]
             generation_id = conn.execute("""INSERT INTO enrichment_generations(run_id,movie_id,model_version_id,fingerprint,prompt_version,configuration,status)
                 VALUES (%s,%s,%s,%s,'test-prompt','{}','PENDING_REVIEW') RETURNING id""", (run_id, movie_id, model_id, "b" * 64)).fetchone()[0]
+            permission_snapshot = conn.execute("""SELECT jsonb_build_object(mta.id::text,jsonb_build_object(
+                'source_record_id',sr.id::text,'source_payload_sha256',encode(sr.payload_sha256,'hex'),
+                'permission_id',sup.id::text,'permission_updated_at',sup.updated_at::text))
+                FROM movie_text_assertions mta JOIN assertion_provenance ap ON ap.id=mta.provenance_id
+                JOIN evidence_records er ON er.id=ap.evidence_record_id JOIN source_records sr ON sr.id=er.source_record_id
+                JOIN cinesense_effective_usage_permission(sr.catalog_source_id,'AI_ENRICHMENT',sr.id,mta.movie_id,'MOVIE_TEXT') sup ON sup.policy='PERMITTED'
+                WHERE mta.movie_id=%s AND mta.text_type='OVERVIEW' AND mta.valid_to IS NULL""", (movie_id,)).fetchone()[0]
+            conn.execute("UPDATE enrichment_generations SET permission_snapshots=%s WHERE id=%s", (json.dumps(permission_snapshot), generation_id))
             pending_provenance = conn.execute("""INSERT INTO assertion_provenance(model_version_id,origin,review_state,prompt_version)
                 VALUES (%s,'MODEL_INFERENCE','UNREVIEWED','test-prompt') RETURNING id""", (model_id,)).fetchone()[0]
             theme_id = conn.execute("""INSERT INTO taxonomy_terms(category_id,term_key,display_name)
@@ -401,15 +605,48 @@ def test_embedding_index_is_incremental_permission_gated_and_retrievable(db_conn
         repository = RetrievalRepository(conn)
         semantic = repository.semantic([1.0, 0.0], current_space,
                                        {"release_year_from": 2020, "genres": ["Adventure"]}, 10)
+        english = repository.semantic([1.0, 0.0], current_space, {"language": "en"}, 10)
+        wrong_language = repository.semantic([1.0, 0.0], current_space, {"language": "fr"}, 10)
+        excluded_tag = repository.semantic([1.0, 0.0], current_space,
+                                           {"excluded_genre_groups": [["adventure"]]}, 10)
+        lexical_excluded = repository.lexical("jazzy", current_space,
+                                              {"excluded_genre_groups": [["adventure"]]}, 10)
         lexical = repository.lexical("jaz", current_space, {}, 10)
         short_prefix = repository.lexical("ja", current_space, {}, 10)
         assert semantic[0]["movie_id"] == movie_id
+        assert english[0]["movie_id"] == movie_id
+        assert wrong_language == []
+        assert excluded_tag == []
+        assert lexical_excluded == []
         assert lexical[0]["movie_id"] == movie_id
         assert "title" in lexical[0]["matched_fields"]
         assert short_prefix[0]["movie_id"] == movie_id
         assert "cast_member" in short_prefix[0]["matched_fields"]
         with pytest.raises(ValueError, match="dimensions"):
             repository.semantic([1.0], current_space, {}, 10)
+
+        overview_id = conn.execute("SELECT id::text FROM movie_text_assertions WHERE movie_id=%s AND text_type='OVERVIEW' AND valid_to IS NULL", (movie_id,)).fetchone()[0]
+        with conn.transaction():
+            AssertionReviewRepository(conn).review(overview_id, "REJECT", "reviewer", "Rejected stale overview claim")
+        assert repository.semantic([1.0, 0.0], current_space, {}, 10) == []
+        assert repository.lexical("ja", current_space, {}, 10) == []
+        assert RetrievalService(conn, provider).search(RetrievalRequest(
+            query="ja", embedding_space_id=space["id"], mode="hybrid"))["results"] == []
+        assert conn.execute("SELECT count(*) FROM evidence_records er JOIN assertion_provenance ap ON ap.evidence_record_id=er.id WHERE ap.review_state='REJECTED'").fetchone()[0] == 1
+
+        source_record = conn.execute("SELECT id::text FROM source_records WHERE catalog_source_id=%s AND external_id='8800456'", (source_id,)).fetchone()[0]
+        scoped = PermissionDecisionRepository(conn)
+        with conn.transaction():
+            scoped.decide(source_key="tmdb", purpose="AI_EMBEDDING", policy="PROHIBITED", scope_type="SOURCE_RECORD",
+                          source_record_id=source_record, reviewer="reviewer", rationale="Scoped revocation fixture")
+        assert repository.semantic([1.0, 0.0], current_space, {}, 10) == []
+        assert repository.lexical("ja", current_space, {}, 10) == []
+        assert RetrievalService(conn, provider).search(RetrievalRequest(
+            query="ja", embedding_space_id=space["id"], mode="hybrid"))["results"] == []
+        with conn.transaction():
+            scoped.decide(source_key="tmdb", purpose="AI_EMBEDDING", policy="PERMITTED", scope_type="SOURCE_RECORD",
+                          source_record_id=source_record, reviewer="reviewer", rationale="Regrant creates new epoch")
+        assert repository.semantic([1.0, 0.0], current_space, {}, 10) == []
 
         conn.execute("UPDATE source_usage_permissions SET policy='PROHIBITED',updated_at=now() WHERE catalog_source_id=%s AND purpose='AI_ENRICHMENT'", (source_id,))
         assert repository.semantic([1.0, 0.0], current_space, {}, 10) == []
@@ -427,6 +664,56 @@ def test_embedding_index_is_incremental_permission_gated_and_retrievable(db_conn
         assert spaces.cleanup_ineligible_documents() == 1
         assert conn.execute("SELECT count(*) FROM movie_embeddings WHERE embedding_space_id=%s", (space["id"],)).fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM movie_semantic_documents WHERE movie_id=%s AND document_text IS NULL AND stale", (movie_id,)).fetchone()[0] == 1
+
+
+def test_unreviewed_cmu_claims_embed_only_after_explicit_source_permission(db_connection):
+    from datetime import date
+
+    with psycopg.connect(db_connection) as conn:
+        ingestion = IngestionRepository(conn)
+        with conn.transaction():
+            source_id = ingestion.ensure_cmu_source()
+            record = CorpusRecord("812345", "/m/unreviewed_fixture", "CMU Fixture", date(2005, 1, 1),
+                (("/m/drama", "Drama"),), "A documented source plot summary.", "a" * 64, "b" * 64,
+                1, 1, "c" * 64, "d" * 64, "e" * 64).normalized()
+            ingestion.ingest_movie(source_id, record)
+            movie_id = conn.execute("SELECT movie_id::text FROM movie_source_links WHERE source_record_id IN (SELECT id FROM source_records WHERE catalog_source_id=%s) LIMIT 1", (source_id,)).fetchone()[0]
+            assert conn.execute("SELECT count(*) FROM assertion_provenance WHERE origin='DATASET' AND review_state='UNREVIEWED'").fetchone()[0] >= 4
+            documents = SemanticDocumentRepository(conn)
+            assert documents.eligible_keys(10, locale="en") == []
+            assert conn.execute("SELECT count(*) FROM source_usage_permissions WHERE catalog_source_id=%s", (source_id,)).fetchone()[0] == 0
+        with conn.transaction():
+            PermissionDecisionRepository(conn).decide(source_key="cmu-movie-summary-corpus", purpose="AI_EMBEDDING",
+                policy="PERMITTED", scope_type="CATALOG_SOURCE", reviewer="rights-reviewed fixture",
+                rationale="Test-only explicit source embedding permission.")
+
+        assert documents.eligible_keys(10, locale="en") == [(movie_id, "en")]
+        settings = EmbeddingSettings(provider="mock", model_id="test/mock-cmu", revision="a" * 40,
+            dimensions=2, pooling="mean", template_version="movie-narrative-test-v1", document_locale="en")
+        repository = EmbeddingRepository(conn)
+        with conn.transaction():
+            space = repository.create_space(settings, settings.revision)
+            repository.activate_space(space["id"])
+        document = documents.build_one(movie_id, "en", settings.template_version)
+        assert document is not None
+        assert "Genres:\nDrama" in document.document_text
+        assert all(item["origin"] == "DATASET" and item["review_state"] == "UNREVIEWED" for item in document.assertions)
+        assert conn.execute("SELECT count(*) FROM assertion_provenance WHERE origin='DATASET' AND review_state='UNREVIEWED'").fetchone()[0] >= 4
+        conn.commit()
+
+        result = EmbeddingIndexPipeline(conn, MockEmbeddingProvider({document.document_text: [1.0, 0.0]})).run(
+            space["id"], limit=10, execute=True)
+        assert result["vectors_inserted"] == 1 and result["failed"] == 0 and result["status"] == "COMPLETED"
+        assert conn.execute("SELECT count(*) FROM movie_embeddings WHERE embedding_space_id=%s", (space["id"],)).fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM semantic_document_assertions WHERE semantic_document_id=(SELECT id FROM movie_semantic_documents WHERE movie_id=%s)", (movie_id,)).fetchone()[0] >= 4
+
+        with conn.transaction():
+            conn.execute("UPDATE assertion_provenance SET review_state='REJECTED' WHERE origin='DATASET'")
+        retrieval = RetrievalRepository(conn)
+        assert retrieval.evidence_for_movie(movie_id, settings.template_version) == []
+        with conn.transaction():
+            assert repository.cleanup_ineligible_documents() == 1
+        assert conn.execute("SELECT count(*) FROM movie_embeddings WHERE embedding_space_id=%s", (space["id"],)).fetchone()[0] == 0
 
 
 def test_embedding_failures_retry_checkpoint_resume_and_version_isolation(db_connection):
@@ -546,6 +833,78 @@ def test_changed_movie_input_creates_new_hash_and_reembedding(db_connection):
         assert conn.execute("SELECT count(*) FROM movie_embeddings WHERE embedding_space_id=%s", (space["id"],)).fetchone()[0] == 1
 
 
+def test_retrieval_evidence_association_does_not_require_embedding(db_connection):
+    with psycopg.connect(db_connection) as conn:
+        ingestion = IngestionRepository(conn)
+        with conn.transaction():
+            source_id = ingestion.ensure_source(policy="PERMITTED", attribution="evidence fixture",
+                                                terms_url="https://example.test/terms")
+            ingestion.ingest_movie(source_id, movie(title="Lexical Evidence Feature", provider_id=8800788))
+            movie_id = conn.execute("SELECT movie_id::text FROM movie_source_links WHERE source_record_id IN "
+                                    "(SELECT id FROM source_records WHERE catalog_source_id=%s)",
+                                    (source_id,)).fetchone()[0]
+            conn.execute("""INSERT INTO source_usage_permissions(catalog_source_id,purpose,policy,terms_uri,
+                reviewed_on,reviewed_by,rationale) VALUES (%s,'AI_EMBEDDING','PERMITTED',
+                'https://example.test/embedding',current_date,'reviewer','isolated retrieval fixture')""",
+                (source_id,))
+
+        settings = EmbeddingSettings(provider="mock", model_id="test/evidence-association", revision="f" * 40,
+                                     dimensions=2, pooling="mean", template_version="evidence-association-v1")
+        spaces = EmbeddingRepository(conn)
+        with conn.transaction():
+            space = spaces.create_space(settings, settings.revision)
+            spaces.activate_space(space["id"])
+
+        docs = SemanticDocumentRepository(conn)
+        document = docs.build_one(movie_id, "en-US", settings.template_version)
+        assert document is not None and document.evidence_ids
+        with conn.transaction():
+            document_id, created = spaces.persist_document(document)
+        assert created
+
+        repository = RetrievalRepository(conn)
+        active_space = spaces.get_space(space["id"])
+        lexical = repository.lexical("Lexical Evidence Feature", active_space, {}, 10)
+        assert [row["movie_id"] for row in lexical] == [movie_id]
+        assert repository.lexical("Lexical Evidence Featurz", active_space, {}, 10)[0]["movie_id"] == movie_id
+        # A common-token overlap must not produce an unrelated title result.
+        assert repository.lexical("The Matrix", active_space, {}, 10) == []
+        assert conn.execute("SELECT count(*) FROM movie_embeddings WHERE semantic_document_id=%s", (document_id,)).fetchone()[0] == 0
+
+        lexical_evidence = repository.evidence_for_movie(movie_id, settings.template_version)
+        expected_ids = sorted(document.evidence_ids)
+        assert sorted({row["evidence_id"] for row in lexical_evidence}) == expected_ids
+        assert all(row["semantic_document_id"] == document_id for row in lexical_evidence)
+        assert len(lexical_evidence) == len({row["evidence_id"] for row in lexical_evidence})
+
+        # An otherwise matching document with no evidence is not given synthetic refs.
+        conn.execute("DELETE FROM movie_semantic_document_evidence WHERE semantic_document_id=%s", (document_id,))
+        assert repository.lexical("Lexical Evidence Feature", active_space, {}, 10)
+        assert repository.evidence_for_movie(movie_id, settings.template_version) == []
+        for evidence_id in document.evidence_ids:
+            conn.execute("INSERT INTO movie_semantic_document_evidence(semantic_document_id,evidence_record_id) "
+                         "VALUES (%s,%s) ON CONFLICT DO NOTHING", (document_id, evidence_id))
+
+        provider = MockEmbeddingProvider({document.document_text: [1.0, 0.0]}, {"Lexical Evidence Feature": [1.0, 0.0]})
+        indexed = EmbeddingIndexPipeline(conn, provider).run(space["id"], limit=1, execute=True)
+        assert indexed["vectors_inserted"] == 1
+        semantic = repository.semantic([1.0, 0.0], active_space, {}, 10)
+        hybrid = RetrievalService(conn, provider).search(RetrievalRequest(
+            query="Lexical Evidence Feature", embedding_space_id=space["id"], mode="hybrid"))
+        assert semantic[0]["movie_id"] == movie_id
+        assert hybrid["results"][0]["movie_id"] == movie_id
+        assert repository.evidence_for_movie(movie_id, settings.template_version) == lexical_evidence
+
+        # Revoking embedding permission invalidates both retrieval and evidence lookup.
+        conn.execute("UPDATE source_usage_permissions SET policy='PROHIBITED',updated_at=now() "
+                     "WHERE catalog_source_id=%s AND purpose='AI_EMBEDDING'", (source_id,))
+        assert repository.lexical("Lexical Evidence Feature", active_space, {}, 10) == []
+        assert repository.semantic([1.0, 0.0], active_space, {}, 10) == []
+        assert RetrievalService(conn, provider).search(RetrievalRequest(
+            query="Lexical Evidence Feature", embedding_space_id=space["id"], mode="hybrid"))["results"] == []
+        assert repository.evidence_for_movie(movie_id, settings.template_version) == []
+
+
 def test_index_limit_is_a_hard_cap_for_one_run(db_connection):
     with psycopg.connect(db_connection) as conn:
         ingestion = IngestionRepository(conn)
@@ -562,11 +921,14 @@ def test_index_limit_is_a_hard_cap_for_one_run(db_connection):
         with conn.transaction():
             space = spaces.create_space(settings, settings.revision)
             spaces.activate_space(space["id"])
-        keys = SemanticDocumentRepository(conn).eligible_keys(3, locale="en-US")
+        document_repository = SemanticDocumentRepository(conn)
+        keys = document_repository.eligible_keys(3, locale="en-US")
+        assert len(document_repository.eligible_keys(1, locale="en-US", offset=1)) == 1
+        assert document_repository.eligible_keys(1, locale="en-US", offset=1)[0] != keys[0]
         docs = [SemanticDocumentRepository(conn).build_one(movie_id, locale, settings.template_version) for movie_id, locale in keys]
         assert all(doc is not None for doc in docs)
         provider = MockEmbeddingProvider({doc.document_text: [1.0, 0.0] for doc in docs})
-        result = EmbeddingIndexPipeline(conn, provider).run(space["id"], limit=1, execute=True)
+        result = EmbeddingIndexPipeline(conn, provider).run(space["id"], limit=1, execute=True, offset=1)
         assert result["eligible_documents"] == 1
         assert result["vectors_inserted"] == 1
         assert conn.execute("SELECT count(*) FROM movie_semantic_documents").fetchone()[0] == 1
@@ -683,6 +1045,7 @@ def test_multi_source_permission_revocation_hides_all_retrieval_and_requires_rei
                 VALUES (%s,'AI_EMBEDDING','PERMITTED','https://example.test/embedding',current_date,'reviewer','explicit test permission') RETURNING id::text""", (secondary_source,)).fetchone()[0]
             evidence = conn.execute("INSERT INTO evidence_records(source_record_id,evidence_key,locator) VALUES (%s,'alternate-title','fixture') RETURNING id::text", (secondary_record,)).fetchone()[0]
             provenance = conn.execute("INSERT INTO assertion_provenance(evidence_record_id,origin,review_state) VALUES (%s,'DATASET','ACCEPTED') RETURNING id::text", (evidence,)).fetchone()[0]
+            conn.execute("INSERT INTO movie_source_links(source_record_id,movie_id,linked_by_provenance_id) VALUES (%s,%s,%s)", (secondary_record,movie_id,provenance))
             conn.execute("""INSERT INTO movie_titles(movie_id,title,normalized_title,locale,title_type,provenance_id)
                 VALUES (%s,'Secondary Name','secondary name','en-US','ALTERNATIVE',%s)""", (movie_id,provenance))
         settings = EmbeddingSettings(provider="mock", model_id="test/multi-source", revision="2" * 40,

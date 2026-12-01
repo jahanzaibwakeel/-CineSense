@@ -21,7 +21,7 @@ public final class DiscoveryController {
 
     public DiscoveryController(@Value("${cinesense.ai.base-url:http://localhost:8001}") String aiBaseUrl,
                                DiscoverySessionStore sessions) {
-        this.ai = RestClient.create(aiBaseUrl);
+        this.ai = AiServiceRestClient.create(aiBaseUrl);
         this.sessions = sessions;
     }
 

@@ -11,6 +11,17 @@ class RetrievalFilters(BaseModel):
     release_year_from: int | None = Field(default=None, ge=1870, le=2200)
     release_year_to: int | None = Field(default=None, ge=1870, le=2200)
     language: str | None = Field(default=None, min_length=2, max_length=16)
+    # Each group is a set of case-insensitive substrings which must all occur
+    # in an affirmative taxonomy term for that movie to be excluded.
+    excluded_genre_groups: list[list[str]] = Field(default_factory=list, max_length=12)
+
+    @field_validator("excluded_genre_groups")
+    @classmethod
+    def validate_excluded_genre_groups(cls, groups: list[list[str]]) -> list[list[str]]:
+        if any(not group or len(group) > 4 or any(not term.strip() or len(term) > 40 for term in group)
+               for group in groups):
+            raise ValueError("excluded genre groups must contain one to four non-empty terms")
+        return groups
 
     @model_validator(mode="after")
     def year_order(self):

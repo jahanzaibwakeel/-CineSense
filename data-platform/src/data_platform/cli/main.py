@@ -10,6 +10,9 @@ from data_platform.policy import PolicyError, require_provider_access, require_p
 from data_platform.providers.tmdb.client import TmdbConfig, TmdbProvider
 from data_platform.database import database_connection
 from data_platform.persistence.ingestion_repository import IngestionRepository
+from data_platform.persistence.review_repository import AssertionReviewRepository, PermissionDecisionRepository
+from data_platform.persistence.wikidata_repository import WikidataAssertionRepository
+from data_platform.cmu.wikidata import WikidataClient
 from data_platform.enrichment.providers import ModelSettings, TransformersProvider
 from data_platform.enrichment.service import EnrichmentRepository, evaluation_report
 from data_platform.embeddings.config import EmbeddingSettings
@@ -35,6 +38,14 @@ def parser() -> argparse.ArgumentParser:
     cmu_ingest.add_argument("--offline", action="store_true", help="Run local-only dry-run without any database connection")
     cmu_ingest.add_argument("--resume", action="store_true", help="Resume from the dataset checkpoint for this archive hash")
     cmu_ingest.add_argument("--wikidata", action="store_true", help="Resolve exact Freebase IDs to Wikidata QIDs")
+    cmu_ingest.add_argument("--reviewed-distinct-manifest", help="Apply only explicit exact-ID decisions for selected title-similarity candidates")
+    wikidata = commands.add_parser("wikidata", help="Import source-backed Wikidata movie claims by exact linked QID")
+    wikidata_ops = wikidata.add_subparsers(dest="wikidata_operation", required=True)
+    wikidata_enrich = wikidata_ops.add_parser("enrich", help="Inspect or persist supported structured claims")
+    wikidata_enrich.add_argument("--limit", type=int, default=50)
+    wikidata_enrich.add_argument("--offset", type=int, default=0)
+    wikidata_enrich.add_argument("--execute", action="store_true", help="Persist claims; default is read-only")
+    wikidata_enrich.add_argument("--resume", action="store_true", help="Resume this bounded QID page after interruption")
     tmdb = commands.add_parser("tmdb", help="Use The Movie Database API")
     operations = tmdb.add_subparsers(dest="operation", required=True)
     for name in ("discover", "search"):
@@ -73,6 +84,39 @@ def parser() -> argparse.ArgumentParser:
     review.add_argument("--rationale")
     evaluate = enrichment_ops.add_parser("evaluate", help="Report metrics from an explicitly human-judged JSONL file")
     evaluate.add_argument("--labels", required=True)
+    assertions = commands.add_parser("assertions", help="Review evidence-linked imported catalog assertions")
+    assertion_ops = assertions.add_subparsers(dest="assertion_operation", required=True)
+    pending = assertion_ops.add_parser("pending", help="List pending imported assertions")
+    pending.add_argument("--source")
+    pending.add_argument("--assertion-type", choices=("MOVIE_TITLE", "MOVIE_TEXT", "MOVIE_TAXONOMY"))
+    pending.add_argument("--limit", type=int, default=25)
+    pending.add_argument("--offset", type=int, default=0)
+    inspect_assertion = assertion_ops.add_parser("inspect", help="Inspect assertion, evidence and source provenance")
+    inspect_assertion.add_argument("--assertion-id", required=True)
+    review_assertion = assertion_ops.add_parser("review", help="Record one explicit assertion decision")
+    review_assertion.add_argument("--assertion-id", required=True)
+    review_assertion.add_argument("--decision", required=True, choices=("ACCEPT", "REJECT", "NEEDS_REVIEW"))
+    review_assertion.add_argument("--reviewer", required=True)
+    review_assertion.add_argument("--rationale", required=True)
+    history_assertion = assertion_ops.add_parser("history", help="Show append-only review history")
+    history_assertion.add_argument("--assertion-id", required=True)
+    assertion_ops.add_parser("summary", help="Summarize assertion review states by source, type and state")
+    permissions = commands.add_parser("permissions", help="Record auditable, independently scoped AI-use decisions")
+    permission_ops = permissions.add_subparsers(dest="permission_operation", required=True)
+    decide_permission = permission_ops.add_parser("decide", help="Record one source-purpose permission decision")
+    decide_permission.add_argument("--source-key", required=True)
+    decide_permission.add_argument("--purpose", required=True, choices=("AI_ENRICHMENT", "AI_EMBEDDING"))
+    decide_permission.add_argument("--policy", required=True, choices=("PERMITTED", "PROHIBITED", "UNKNOWN"))
+    decide_permission.add_argument("--scope", dest="scope_type", required=True,
+        choices=("CATALOG_SOURCE", "SOURCE_RECORD", "MOVIE", "ASSERTION_TYPE"))
+    decide_permission.add_argument("--source-record-id")
+    decide_permission.add_argument("--movie-id")
+    decide_permission.add_argument("--assertion-type")
+    decide_permission.add_argument("--reviewer", required=True)
+    decide_permission.add_argument("--rationale", required=True)
+    permission_history = permission_ops.add_parser("history", help="Show source-purpose permission decision history")
+    permission_history.add_argument("--source-key", required=True)
+    permission_history.add_argument("--purpose", choices=("AI_ENRICHMENT", "AI_EMBEDDING"))
     embeddings = commands.add_parser("embeddings", help="Versioned semantic document indexing and retrieval")
     embedding_ops = embeddings.add_subparsers(dest="embedding_operation", required=True)
     spaces = embedding_ops.add_parser("spaces", help="List, create, or activate an embedding space")
@@ -85,6 +129,7 @@ def parser() -> argparse.ArgumentParser:
     index = embedding_ops.add_parser("index", help="Build permitted semantic documents and vectors")
     index.add_argument("--space-id", required=True)
     index.add_argument("--limit", type=int, default=50)
+    index.add_argument("--offset", type=int, default=0, help="Skip this many eligible documents for bounded page processing")
     index_mode = index.add_mutually_exclusive_group(required=True)
     index_mode.add_argument("--dry-run", action="store_true")
     index_mode.add_argument("--execute", action="store_true")
@@ -108,13 +153,19 @@ def _limit(value: int) -> None:
 
 def run(args: argparse.Namespace) -> dict[str, object]:
     if getattr(args, "provider", None) == "cmu":
-        if not 1 <= args.limit <= 50:
-            raise ValueError("CMU catalog import --limit must be between 1 and 50.")
+        if not 1 <= args.limit <= 500:
+            raise ValueError("CMU catalog import --limit must be between 1 and 500.")
         if args.execute and args.offline:
             raise ValueError("--offline is only valid for a dry run.")
         return run_cmu_ingestion(args)
+    if getattr(args, "provider", None) == "wikidata":
+        return run_wikidata(args)
     if getattr(args, "provider", None) == "enrich":
         return run_enrichment(args)
+    if getattr(args, "provider", None) == "assertions":
+        return run_assertions(args)
+    if getattr(args, "provider", None) == "permissions":
+        return run_permissions(args)
     if getattr(args, "provider", None) == "embeddings":
         return run_embeddings(args)
     _limit(args.limit) if hasattr(args, "limit") else None
@@ -378,12 +429,186 @@ def run_enrichment(args: argparse.Namespace) -> dict[str, object]:
         connection.close()
 
 
+def run_assertions(args: argparse.Namespace) -> dict[str, object]:
+    if args.assertion_operation == "pending":
+        _limit(args.limit)
+        if args.offset < 0:
+            raise ValueError("--offset must be zero or greater")
+    if args.assertion_operation == "review":
+        if not args.reviewer.strip():
+            raise ValueError("--reviewer must not be blank")
+        if len(args.rationale.strip()) < 8:
+            raise ValueError("--rationale must contain at least 8 characters")
+    connection = database_connection()
+    try:
+        repository = AssertionReviewRepository(connection)
+        if args.assertion_operation == "pending":
+            return {"assertions": repository.pending(args.limit, args.offset, args.source, args.assertion_type)}
+        if args.assertion_operation == "inspect":
+            return repository.inspect(args.assertion_id)
+        if args.assertion_operation == "history":
+            return {"events": repository.history(args.assertion_id)}
+        if args.assertion_operation == "summary":
+            return {"summary": repository.summary()}
+        if args.assertion_operation == "review":
+            with connection.transaction():
+                return repository.review(args.assertion_id, args.decision, args.reviewer, args.rationale)
+        raise ValueError("unsupported assertions operation")
+    finally:
+        connection.close()
+
+
+def run_permissions(args: argparse.Namespace) -> dict[str, object]:
+    connection = database_connection()
+    try:
+        repository = PermissionDecisionRepository(connection)
+        if args.permission_operation == "decide":
+            with connection.transaction():
+                return repository.decide(source_key=args.source_key, purpose=args.purpose, policy=args.policy,
+                    scope_type=args.scope_type, reviewer=args.reviewer, rationale=args.rationale,
+                    source_record_id=args.source_record_id, movie_id=args.movie_id, assertion_type=args.assertion_type)
+        if args.permission_operation == "history":
+            with connection.cursor() as cur:
+                cur.execute("""SELECT e.id::text,e.purpose,e.scope_type,e.source_record_id::text,e.movie_id::text,
+                    e.assertion_type,e.previous_policy,e.new_policy,e.reviewer,e.rationale,e.decided_at
+                    FROM source_usage_permission_events e JOIN catalog_sources cs ON cs.id=e.catalog_source_id
+                    WHERE cs.source_key=%s AND (%s IS NULL OR e.purpose=%s) ORDER BY e.decided_at,e.id""",
+                    (args.source_key, args.purpose, args.purpose))
+                names = [column.name for column in cur.description]
+                return {"events": [dict(zip(names, row)) for row in cur.fetchall()]}
+        raise ValueError("unsupported permissions operation")
+    finally:
+        connection.close()
+
+
+def run_wikidata(args: argparse.Namespace) -> dict[str, object]:
+    if args.wikidata_operation != "enrich":
+        raise ValueError("unsupported Wikidata operation")
+    if not 1 <= args.limit <= 50:
+        raise ValueError("Wikidata claim page size must be between 1 and 50.")
+    if args.offset < 0:
+        raise ValueError("--offset must be zero or greater")
+    connection = database_connection()
+    client = WikidataClient(timeout=60.0)
+    try:
+        # The initial QID SELECT otherwise opens an implicit transaction and
+        # later transaction blocks degrade to savepoints that are rolled back
+        # when this connection closes.
+        connection.autocommit = True
+        with connection.cursor() as cur:
+            cur.execute("""SELECT DISTINCT mei.external_id FROM movie_external_identifiers mei
+                JOIN assertion_provenance ap ON ap.id=mei.provenance_id
+                JOIN evidence_records er ON er.id=ap.evidence_record_id
+                JOIN source_records sr ON sr.id=er.source_record_id
+                JOIN catalog_sources cs ON cs.id=sr.catalog_source_id AND cs.source_key='wikidata'
+                JOIN movie_source_links msl ON msl.movie_id=mei.movie_id AND msl.source_record_id=sr.id
+                WHERE mei.identifier_type='wikidata' ORDER BY mei.external_id""")
+            qids = [row[0] for row in cur.fetchall()]
+        selected = qids[args.offset:args.offset + args.limit]
+        # Keep SPARQL pages small enough for the public endpoint's response
+        # window; database persistence remains bounded to the requested page.
+        snapshots = client.structured_movie_claims(selected, batch_size=10)
+        property_counts: dict[str, int] = {}
+        for snapshot in snapshots.values():
+            for claim in snapshot["claims"]:
+                property_counts[claim.property_id] = property_counts.get(claim.property_id, 0) + 1
+        preview = {"operation": "wikidata.enrich", "mode": "execute" if args.execute else "dry-run",
+            "source": "wikidata", "qids_total": len(qids), "offset": args.offset,
+            "qids_selected": len(selected), "claims_retrieved": sum(property_counts.values()),
+            "claims_by_property": dict(sorted(property_counts.items())),
+            "ai_embedding_permission_granted": False, "writes": 0 if not args.execute else None}
+        if not args.execute:
+            return preview
+
+        source = connection.execute("SELECT id::text FROM catalog_sources WHERE source_key='wikidata' AND content_policy='PERMITTED'").fetchone()
+        if source is None:
+            raise RuntimeError("Wikidata source is not explicitly permitted for catalog persistence.")
+        source_id = source[0]
+        scope = {"operation": "wikidata-structured-claims-v1", "source_key": "wikidata",
+                 "qids": selected, "offset": args.offset, "limit": args.limit,
+                 "ai_embedding_permission": "not granted"}
+        with connection.transaction():
+            with connection.cursor() as cur:
+                cur.execute("""SELECT id::text,status FROM ingestion_runs WHERE catalog_source_id=%s AND job_type='DATASET_IMPORT'
+                    AND requested_scope=%s::jsonb ORDER BY started_at DESC LIMIT 1 FOR UPDATE""",
+                    (source_id, json.dumps(scope, sort_keys=True)))
+                running = cur.fetchone()
+                if args.resume and running and running[1] == "RUNNING":
+                    run_id = running[0]
+                else:
+                    cur.execute("""INSERT INTO ingestion_runs(catalog_source_id,job_type,status,requested_scope)
+                        VALUES (%s,'DATASET_IMPORT','RUNNING',%s::jsonb) RETURNING id::text""",
+                        (source_id, json.dumps(scope, sort_keys=True)))
+                    run_id = cur.fetchone()[0]
+                cur.execute("SELECT cursor_state->>'page' FROM ingestion_checkpoints WHERE catalog_source_id=%s AND job_key=%s",
+                            (source_id, f"{scope['operation']}:{args.offset}"))
+                row = cur.fetchone()
+                start = int(row[0]) if args.resume and row and row[0] else 0
+
+        repository = WikidataAssertionRepository(connection)
+        totals = {"release_dates": 0, "languages": 0, "runtimes": 0, "countries": 0,
+                  "genres": 0, "directors": 0, "cast_skipped": 0,
+                  "unsupported_dates": 0, "unsupported_values": 0, "unchanged": 0}
+        failed = processed = 0
+        job_key = f"{scope['operation']}:{args.offset}"
+        for index in range(start, len(selected)):
+            qid = selected[index]
+            snapshot = snapshots[qid]
+            try:
+                with connection.transaction():
+                    outcome = repository.persist_movie_claims(qid, snapshot["claims"], snapshot["modified_at"])
+                    processed += 1
+                    for key, value in outcome.items():
+                        totals[key] = totals.get(key, 0) + int(value)
+                    connection.execute("""INSERT INTO ingestion_checkpoints(catalog_source_id,job_key,cursor_state,last_successful_external_id,run_id)
+                        VALUES (%s,%s,%s,%s,%s) ON CONFLICT(catalog_source_id,job_key) DO UPDATE SET
+                        cursor_state=excluded.cursor_state,last_successful_external_id=excluded.last_successful_external_id,
+                        run_id=excluded.run_id,updated_at=now()""",
+                        (source_id, job_key, json.dumps({"page": index + 1}), qid, run_id))
+                    connection.execute("""UPDATE ingestion_failures SET status='RESOLVED',resolved_at=now(),
+                        attempt_count=attempt_count+1 WHERE catalog_source_id=%s AND provider_external_id=%s
+                        AND processing_stage='wikidata-structured-claims' AND status='OPEN'""", (source_id, qid))
+                    connection.execute("UPDATE ingestion_runs SET pages_processed=pages_processed+1,records_discovered=records_discovered+1 WHERE id=%s", (run_id,))
+            except Exception as exc:
+                failed += 1
+                with connection.transaction():
+                    connection.execute("""INSERT INTO ingestion_failures(run_id,catalog_source_id,provider_external_id,
+                        processing_stage,failure_category,error_summary,retryable)
+                        VALUES (%s,%s,%s,'wikidata-structured-claims','PERSISTENCE',%s,true)""",
+                        (run_id, source_id, qid, type(exc).__name__))
+                    connection.execute("UPDATE ingestion_runs SET records_failed=records_failed+1 WHERE id=%s", (run_id,))
+                break
+        with connection.transaction():
+            status = "PARTIAL" if failed else "COMPLETED"
+            unchanged = int(totals.get("unchanged", 0))
+            changed = max(0, processed - unchanged)
+            connection.execute("""UPDATE ingestion_runs SET status=%s,finished_at=now(),records_discovered=%s,
+                records_inserted=0,records_updated=%s,records_skipped=%s,records_failed=%s WHERE id=%s AND status='RUNNING'""",
+                (status, processed + failed, changed, unchanged, failed, run_id))
+            for key, value in totals.items():
+                connection.execute("""INSERT INTO ingestion_quality_metrics(run_id,metric_key,metric_value)
+                    VALUES (%s,%s,%s) ON CONFLICT(run_id,metric_key) DO UPDATE SET
+                    metric_value=excluded.metric_value,updated_at=now()""", (run_id, f"wikidata_{key}", value))
+        return {**preview, "mode": "execute", "run_id": run_id, "claims_persisted": totals,
+                "processed": processed, "failed": failed, "status": status}
+    finally:
+        client.close()
+        connection.close()
+
+
 def run_embeddings(args: argparse.Namespace) -> dict[str, object]:
     operation = args.embedding_operation
     if hasattr(args, "limit") and not 1 <= args.limit <= 250:
         raise ValueError("--limit must be between 1 and 250.")
+    if operation == "index" and getattr(args, "offset", 0) < 0:
+        raise ValueError("--offset must be non-negative.")
     connection = database_connection()
     try:
+        # The indexing pipeline commits documents and vector batches independently
+        # for resumability. In autocommit mode each explicit transaction context
+        # is a real commit boundary instead of a savepoint inside the first read.
+        if operation == "index":
+            connection.autocommit = True
         repo = EmbeddingRepository(connection)
         if operation == "spaces":
             if args.space_operation == "list":
@@ -407,7 +632,7 @@ def run_embeddings(args: argparse.Namespace) -> dict[str, object]:
                 space = repo.get_space(args.space_id, active=True)
                 provider = TransformersEmbeddingProvider(EmbeddingSettings.from_space(space))
             return EmbeddingIndexPipeline(connection, provider).run(args.space_id, limit=args.limit,
-                execute=args.execute, retry_failures=args.retry_failures)
+                execute=args.execute, retry_failures=args.retry_failures, offset=args.offset)
         if operation == "retrieve":
             if not 1 <= args.limit <= 50:
                 raise ValueError("--limit must be between 1 and 50.")
@@ -429,7 +654,7 @@ def run_embeddings(args: argparse.Namespace) -> dict[str, object]:
 def main() -> None:
     try:
         args = parser().parse_args()
-        print(json.dumps(run(args), ensure_ascii=False, indent=2))
+        print(json.dumps(run(args), ensure_ascii=False, indent=2, default=str))
     except (PolicyError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None

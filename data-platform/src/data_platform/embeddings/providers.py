@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, Sequence
@@ -29,6 +30,8 @@ class TransformersEmbeddingProvider:
         self._tokenizer = None
         self._model = None
         self._torch = None
+        self.last_load_latency_ms: float | None = None
+        self.last_inference_latency_ms: float | None = None
 
     def resolve_revision(self) -> str:
         if re.fullmatch(r"[0-9a-f]{40}", self.revision):
@@ -46,8 +49,10 @@ class TransformersEmbeddingProvider:
         return sha
 
     def _load(self) -> None:
+        self.last_load_latency_ms = None
         if self._model is not None:
             return
+        load_started = time.perf_counter()
         try:
             import torch
             from transformers import AutoModel, AutoTokenizer
@@ -80,6 +85,7 @@ class TransformersEmbeddingProvider:
         native_dimensions = int(model.config.hidden_size)
         self.settings.validate_dimensions_for_model(native_dimensions)
         self._torch, self._tokenizer, self._model = torch, tokenizer, model
+        self.last_load_latency_ms = round((time.perf_counter() - load_started) * 1000, 3)
 
     def _pool(self, hidden, attention_mask):
         torch = self._torch
@@ -94,7 +100,9 @@ class TransformersEmbeddingProvider:
     def _embed(self, texts: Sequence[str], *, queries: bool) -> list[list[float]]:
         if not texts:
             return []
+        self.last_inference_latency_ms = None
         self._load()
+        inference_started = time.perf_counter()
         results: list[list[float]] = []
         instruction = f"Instruct: {self.settings.query_instruction}\nQuery: "
         for offset in range(0, len(texts), self.settings.batch_size):
@@ -110,14 +118,30 @@ class TransformersEmbeddingProvider:
             with self._torch.inference_mode():
                 output = self._model(**tokens)
                 pooled = self._pool(output.last_hidden_state, tokens["attention_mask"])
-                pooled = pooled[:, :self.settings.dimensions]
-                if self.settings.normalize:
-                    pooled = self._torch.nn.functional.normalize(pooled, p=2, dim=1)
-            vectors = pooled.float().cpu().tolist()
-            for vector in vectors:
-                validate_vector(vector, self.settings.dimensions, require_unit_norm=self.settings.normalize)
+                # Convert reduced-precision model outputs to float32 before the
+                # final Python-float normalization and persisted-vector validation.
+                pooled = pooled[:, :self.settings.dimensions].float()
+            vectors = pooled.cpu().tolist()
+            if self.settings.normalize:
+                vectors = [normalize_vector(vector, self.settings.dimensions) for vector in vectors]
+            else:
+                for vector in vectors:
+                    validate_vector(vector, self.settings.dimensions)
             results.extend(vectors)
+        self.last_inference_latency_ms = round((time.perf_counter() - inference_started) * 1000, 3)
         return results
+
+    def runtime_info(self) -> dict:
+        device = self.settings.device
+        if device == "auto" and self._torch is not None:
+            device = "cuda" if self._torch.cuda.is_available() else "cpu"
+        info = {"device": device}
+        if device == "cuda" and self._torch is not None and self._torch.cuda.is_available():
+            index = self._torch.cuda.current_device()
+            props = self._torch.cuda.get_device_properties(index)
+            info.update({"gpu": props.name, "gpu_memory_bytes": int(props.total_memory),
+                         "gpu_memory_allocated_bytes": int(self._torch.cuda.memory_allocated(index))})
+        return info
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
         return self._embed(texts, queries=False)
@@ -156,6 +180,18 @@ def validate_vector(vector: Sequence[float], dimensions: int, *, require_unit_no
     if any(not math.isfinite(float(value)) for value in vector):
         raise ValueError("Embedding vectors must contain only finite values.")
     if require_unit_norm:
-        norm = math.sqrt(sum(float(value) ** 2 for value in vector))
+        norm = math.sqrt(math.fsum(float(value) ** 2 for value in vector))
         if not math.isclose(norm, 1.0, rel_tol=1e-4, abs_tol=1e-4):
             raise ValueError("Normalized embeddings must have unit L2 norm.")
+
+
+def normalize_vector(vector: Sequence[float], dimensions: int) -> list[float]:
+    """Normalize the final Python-float representation that will be persisted."""
+    values = [float(value) for value in vector]
+    validate_vector(values, dimensions)
+    norm = math.sqrt(math.fsum(value * value for value in values))
+    if not math.isfinite(norm) or norm <= 0.0:
+        raise ValueError("Embedding vectors must have a positive finite norm.")
+    normalized = [value / norm for value in values]
+    validate_vector(normalized, dimensions, require_unit_norm=True)
+    return normalized

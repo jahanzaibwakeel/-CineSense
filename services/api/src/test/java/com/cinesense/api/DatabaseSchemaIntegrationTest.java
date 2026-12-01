@@ -35,10 +35,16 @@ class DatabaseSchemaIntegrationTest {
     @Autowired
     JdbcTemplate jdbc;
 
+    @Autowired
+    EvaluationController evaluations;
+
+    @Autowired
+    CatalogDiscoveryController catalogDiscovery;
+
     @Test
     void migrationsCreateExtensionsTablesAndSearchIndexes() {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM flyway_schema_history WHERE success", Integer.class))
-                .isEqualTo(16);
+                .isEqualTo(21);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_extension WHERE extname IN ('vector', 'pg_trgm')", Integer.class))
                 .isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT to_regclass('movie_titles_normalized_idx') IS NOT NULL", Boolean.class))
@@ -55,10 +61,52 @@ class DatabaseSchemaIntegrationTest {
         assertThat(jdbc.queryForObject("SELECT to_regclass('embedding_index_checkpoints') IS NOT NULL", Boolean.class)).isTrue();
         assertThat(jdbc.queryForObject("SELECT to_regclass('embedding_index_failures') IS NOT NULL", Boolean.class)).isTrue();
         assertThat(jdbc.queryForObject("SELECT to_regclass('embedding_document_failures') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('evaluation_queries') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('evaluation_runs') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('evaluation_query_embeddings') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('evaluation_judgment_history') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('evaluation_constraint_judgments') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('evaluation_experiment_promotions') IS NOT NULL", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT to_regclass('anonymous_movie_feedback') IS NOT NULL", Boolean.class)).isTrue();
         assertThat(jdbc.queryForObject("SELECT to_regclass('movie_titles_normalized_prefix_idx') IS NOT NULL", Boolean.class)).isTrue();
         assertThat(jdbc.queryForObject("SELECT to_regclass('movie_titles_current_assertion_uq') IS NOT NULL", Boolean.class)).isTrue();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_constraint WHERE conname='source_usage_permissions_purpose_check'", Integer.class)).isEqualTo(1);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM information_schema.columns WHERE table_name='semantic_document_sources' AND column_name IN ('enrichment_permission_id','enrichment_permission_updated_at','source_policy_updated_at')", Integer.class)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM information_schema.columns WHERE table_name='evaluation_runs' AND column_name IN ('dataset_version','technical_trace')", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_trigger WHERE tgname='evaluation_runs_terminal_immutable' AND NOT tgisinternal", Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void technicalEvaluationTraceIsVersionedAndTerminalRunsAreImmutable() {
+        UUID queryId = jdbc.queryForObject("INSERT INTO evaluation_queries(origin,query_text,dataset_version) VALUES ('BENCHMARK','technical fixture query','fixture-v1') RETURNING id", UUID.class);
+        UUID experimentId = jdbc.queryForObject("INSERT INTO evaluation_experiments(name) VALUES ('technical trace fixture') RETURNING id", UUID.class);
+        UUID runId = jdbc.queryForObject("INSERT INTO evaluation_runs(query_id,experiment_id,status,query_snapshot,dataset_version,technical_trace) VALUES (?,?,'RUNNING','technical fixture query','fixture-v1','{\"schema_valid\":true}'::jsonb) RETURNING id", UUID.class, queryId, experimentId);
+        jdbc.update("UPDATE evaluation_runs SET status='COMPLETED',completed_at=now() WHERE id=?", runId);
+        assertThat(jdbc.queryForObject("SELECT dataset_version FROM evaluation_runs WHERE id=?", String.class, runId)).isEqualTo("fixture-v1");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> jdbc.update("UPDATE evaluation_runs SET technical_trace='{}'::jsonb WHERE id=?", runId))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+    }
+
+    @Test
+    void technicalModelSummaryAndPairedComparisonStaySeparateFromHumanMetrics() {
+        UUID queryId = jdbc.queryForObject("INSERT INTO evaluation_queries(stable_key,origin,query_text,dataset_version) VALUES ('technical-case-v1','BENCHMARK','technical comparison case','fixture-v1') RETURNING id", UUID.class);
+        UUID baselineId = jdbc.queryForObject("INSERT INTO evaluation_experiments(name) VALUES ('technical baseline') RETURNING id", UUID.class);
+        UUID candidateId = jdbc.queryForObject("INSERT INTO evaluation_experiments(name) VALUES ('technical candidate') RETURNING id", UUID.class);
+        String trace = "{\"provider\":\"transformers\",\"model_id\":\"fixture-model\",\"model_revision\":\"fixture-revision\",\"prompt_version\":\"prompt-v1\",\"schema_valid\":true,\"evidence_span_valid\":true,\"failure_category\":null,\"inference_latency_ms\":10.0,\"deterministic_gate\":{\"gate_passed\":true},\"embedding\":{\"dimensions\":1024}}";
+        UUID baselineRun = jdbc.queryForObject("INSERT INTO evaluation_runs(query_id,experiment_id,status,query_snapshot,dataset_version,technical_trace,timings,intent_snapshot) VALUES (?,?,'COMPLETED','technical comparison case','fixture-v1',?::jsonb,'{\"query_embedding_ms\":20}'::jsonb,'{\"required_constraints\":[],\"preferred_attributes\":[{}],\"excluded_attributes\":[],\"reference_movies\":[]}') RETURNING id", UUID.class, queryId, baselineId, trace);
+        UUID candidateRun = jdbc.queryForObject("INSERT INTO evaluation_runs(query_id,experiment_id,status,query_snapshot,dataset_version,technical_trace,timings,intent_snapshot) VALUES (?,?,'COMPLETED','technical comparison case','fixture-v1',?::jsonb,'{\"query_embedding_ms\":15}'::jsonb,'{\"required_constraints\":[{}],\"preferred_attributes\":[],\"excluded_attributes\":[{}],\"reference_movies\":[{}]}') RETURNING id", UUID.class, queryId, candidateId, trace);
+
+        var summaries = evaluations.technicalSummary();
+        assertThat(summaries).anySatisfy(row -> {
+            assertThat(row).containsEntry("dataset_version", "fixture-v1");
+            assertThat(row).containsEntry("run_count", 2L);
+            assertThat(row).containsKey("schema_valid_rate");
+        });
+        var comparison = evaluations.compareTechnicalRuns(candidateId, baselineId);
+        assertThat(comparison).containsEntry("paired_technical_runs", 1);
+        assertThat(comparison.get("semantics").toString()).contains("not human accuracy");
+        assertThat(comparison.get("comparisons").toString()).contains("requirements=1", "preferences=0", "exclusions=1", "reference_movies=1");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM evaluation_judgments WHERE run_id IN (?,?)", Integer.class, baselineRun, candidateRun)).isZero();
     }
 
     @Test
@@ -103,5 +151,80 @@ class DatabaseSchemaIntegrationTest {
                 "INSERT INTO movie_embeddings(semantic_document_id, embedding_space_id, embedding_dimension, embedding) "
                         + "VALUES (?, ?, 3, '[0.1,0.2]')", documentId, spaceId))
                 .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void evaluationSchemaPersistsRunsAndAppendOnlyJudgmentHistory() {
+        UUID movieId = jdbc.queryForObject("INSERT INTO movies DEFAULT VALUES RETURNING id", UUID.class);
+        UUID queryId = jdbc.queryForObject("INSERT INTO evaluation_queries(origin,query_text) VALUES ('LIVE','a measured integration test') RETURNING id", UUID.class);
+        UUID experimentId = jdbc.queryForObject("INSERT INTO evaluation_experiments(name) VALUES ('integration experiment') RETURNING id", UUID.class);
+        UUID runId = jdbc.queryForObject("INSERT INTO evaluation_runs(query_id,experiment_id,status,query_snapshot) VALUES (?,?,'COMPLETED','a measured integration test') RETURNING id", UUID.class,queryId,experimentId);
+        jdbc.update("INSERT INTO evaluation_results(run_id,movie_id,final_rank,retrieval_method,ranking_score,result_snapshot) VALUES (?, ?, 1,'hybrid',0.01,'{}'::jsonb)",runId,movieId);
+        UUID judgmentId = jdbc.queryForObject("INSERT INTO evaluation_judgments(run_id,movie_id,reviewed_rank,category,score,reviewer,reason) VALUES (?, ?, 1,'RELEVANT',3,'reviewer-test','source evidence supports this decision') RETURNING id",UUID.class,runId,movieId);
+        jdbc.update("UPDATE evaluation_judgments SET category='HIGHLY_RELEVANT',score=4,updated_at=now() WHERE id=?",judgmentId);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM evaluation_judgment_history WHERE judgment_id=?",Integer.class,judgmentId)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM evaluation_results WHERE run_id=? AND movie_id=?",Integer.class,runId,movieId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT atttypmod FROM pg_attribute WHERE attrelid='evaluation_query_embeddings'::regclass AND attname='embedding'",Integer.class)).isEqualTo(1024);
+    }
+
+    @Test
+    void experimentComparisonUsesCanonicalPrimaryTitleForSharedQueries() {
+        UUID movieId = jdbc.queryForObject("INSERT INTO movies DEFAULT VALUES RETURNING id", UUID.class);
+        UUID provenanceId = jdbc.queryForObject("INSERT INTO assertion_provenance(origin,review_state) VALUES ('INTERNAL','ACCEPTED') RETURNING id", UUID.class);
+        jdbc.update("INSERT INTO movie_titles(movie_id,title,normalized_title,locale,title_type,provenance_id) VALUES (?, 'Comparison Test Film','comparison test film','en','PRIMARY',?)", movieId,provenanceId);
+        UUID queryId = jdbc.queryForObject("INSERT INTO evaluation_queries(origin,query_text) VALUES ('LIVE','an integration comparison query') RETURNING id", UUID.class);
+        UUID baselineId = jdbc.queryForObject("INSERT INTO evaluation_experiments(name) VALUES ('comparison baseline') RETURNING id", UUID.class);
+        UUID candidateId = jdbc.queryForObject("INSERT INTO evaluation_experiments(name,baseline_experiment_id) VALUES ('comparison candidate',?) RETURNING id", UUID.class,baselineId);
+        UUID baselineRunId = jdbc.queryForObject("INSERT INTO evaluation_runs(query_id,experiment_id,status,query_snapshot) VALUES (?,?,'COMPLETED','an integration comparison query') RETURNING id", UUID.class,queryId,baselineId);
+        UUID candidateRunId = jdbc.queryForObject("INSERT INTO evaluation_runs(query_id,experiment_id,status,query_snapshot) VALUES (?,?,'COMPLETED','an integration comparison query') RETURNING id", UUID.class,queryId,candidateId);
+        jdbc.update("INSERT INTO evaluation_results(run_id,movie_id,final_rank,retrieval_method,ranking_score,result_snapshot) VALUES (?, ?, 1,'hybrid',0.01,'{\"title\":\"Comparison Test Film\"}'::jsonb)",baselineRunId,movieId);
+        jdbc.update("INSERT INTO evaluation_results(run_id,movie_id,final_rank,retrieval_method,ranking_score,result_snapshot) VALUES (?, ?, 1,'hybrid',0.02,'{\"title\":\"Comparison Test Film\"}'::jsonb)",candidateRunId,movieId);
+
+        var comparison = evaluations.compare(candidateId,baselineId);
+        assertThat(comparison).containsEntry("shared_query_count",1);
+        assertThat(comparison.get("queries")).isInstanceOf(java.util.List.class);
+        assertThat(comparison.get("queries").toString()).contains("an integration comparison query");
+        assertThat(comparison.get("queries").toString()).contains("Comparison Test Film");
+    }
+
+    @Test
+    void constraintJudgmentsFeedbackAndQueryPromotionKeepTheirAuditScope() {
+        UUID movieId = jdbc.queryForObject("INSERT INTO movies DEFAULT VALUES RETURNING id", UUID.class);
+        UUID queryId = jdbc.queryForObject("INSERT INTO evaluation_queries(origin,query_text) VALUES ('LIVE','an audited query promotion') RETURNING id", UUID.class);
+        UUID experimentId = jdbc.queryForObject("INSERT INTO evaluation_experiments(name) VALUES ('audit test experiment') RETURNING id", UUID.class);
+        UUID runId = jdbc.queryForObject("INSERT INTO evaluation_runs(query_id,experiment_id,status,query_snapshot) VALUES (?,?,'COMPLETED','an audited query promotion') RETURNING id", UUID.class, queryId, experimentId);
+        jdbc.update("INSERT INTO evaluation_results(run_id,movie_id,final_rank,retrieval_method,ranking_score,result_snapshot) VALUES (?, ?, 1,'hybrid',0.01,'{}'::jsonb)", runId, movieId);
+        jdbc.update("INSERT INTO evaluation_constraint_judgments(run_id,category,score,reviewer,reason) VALUES (?,'ACCURATE',4,'reviewer-test','the explicit constraints are preserved')", runId);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM evaluation_constraint_judgment_history WHERE run_id=?", Integer.class, runId)).isEqualTo(1);
+
+        UUID profileId = UUID.randomUUID();
+        jdbc.update("INSERT INTO anonymous_movie_feedback(profile_id,movie_id,feedback_type) VALUES (?,?,'LIKE')", profileId, movieId);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM anonymous_movie_feedback WHERE profile_id=?", Integer.class, profileId)).isEqualTo(1);
+        UUID unrelatedProfile = UUID.randomUUID();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM anonymous_movie_feedback WHERE profile_id=?", Integer.class, unrelatedProfile)).isZero();
+
+        jdbc.update("UPDATE evaluation_queries SET origin='BENCHMARK',stable_key='live-audit',promoted_by='reviewer-test',promotion_reason='useful human-reviewed benchmark case',promoted_at=now() WHERE id=?", queryId);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM evaluation_query_promotion_history WHERE query_id=?", Integer.class, queryId)).isEqualTo(1);
+    }
+
+    @Test
+    void browserFeedbackIsScopedByProfileAndCannotTargetMissingMovies() {
+        UUID firstMovie = jdbc.queryForObject("INSERT INTO movies DEFAULT VALUES RETURNING id", UUID.class);
+        UUID secondMovie = jdbc.queryForObject("INSERT INTO movies DEFAULT VALUES RETURNING id", UUID.class);
+        UUID firstProfile = UUID.randomUUID();
+        UUID secondProfile = UUID.randomUUID();
+
+        catalogDiscovery.saveFeedback(firstMovie, new CatalogDiscoveryController.FeedbackInput(firstProfile, "LIKE"));
+        catalogDiscovery.saveFeedback(firstMovie, new CatalogDiscoveryController.FeedbackInput(secondProfile, "DISLIKE"));
+        catalogDiscovery.saveFeedback(firstMovie, new CatalogDiscoveryController.FeedbackInput(firstProfile, "SAVE"));
+
+        assertThat(jdbc.queryForObject("SELECT feedback_type FROM anonymous_movie_feedback WHERE profile_id=? AND movie_id=?",
+                String.class, firstProfile, firstMovie)).isEqualTo("SAVE");
+        assertThat(jdbc.queryForObject("SELECT feedback_type FROM anonymous_movie_feedback WHERE profile_id=? AND movie_id=?",
+                String.class, secondProfile, firstMovie)).isEqualTo("DISLIKE");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM anonymous_movie_feedback WHERE profile_id=?", Integer.class, firstProfile)).isEqualTo(1);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> catalogDiscovery.saveFeedback(secondMovie,
+                new CatalogDiscoveryController.FeedbackInput(firstProfile, "NOT_A_DECISION")))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
     }
 }
